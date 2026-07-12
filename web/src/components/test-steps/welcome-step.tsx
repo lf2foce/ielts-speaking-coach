@@ -1,0 +1,94 @@
+"use client";
+
+import { useState } from "react";
+import { Logo, PrimaryButton } from "@/components/total/shell";
+
+export interface CandidateInfo {
+  fullName: string;
+  email: string;
+  program: "Senior English" | "SIMPLE IELTS";
+  location: "At center" | "At home";
+}
+
+function Toggle<T extends string>({
+  options,
+  value,
+  onChange,
+}: {
+  options: T[];
+  value: T;
+  onChange: (v: T) => void;
+}) {
+  return (
+    <div className="flex gap-2">
+      {options.map((opt) => (
+        <button
+          key={opt}
+          type="button"
+          onClick={() => onChange(opt)}
+          className={`flex-1 rounded-full border px-3 py-2 text-xs font-semibold transition ${
+            value === opt
+              ? "border-total-navy bg-total-navy text-white"
+              : "border-total-navy/25 text-total-navy"
+          }`}
+        >
+          {opt}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function WelcomeStep({ onBegin }: { onBegin: (info: CandidateInfo) => void }) {
+  const [fullName, setFullName] = useState("");
+  const [email, setEmail] = useState("");
+  const [program, setProgram] = useState<CandidateInfo["program"]>("Senior English");
+  const [location, setLocation] = useState<CandidateInfo["location"]>("At center");
+
+  const canBegin = fullName.trim().length > 0 && email.trim().length > 0;
+
+  return (
+    <div className="flex flex-1 flex-col">
+      <Logo />
+      <p className="text-center text-[11px] font-bold uppercase tracking-wider text-total-gold">
+        Speaking placement · 5 parts · ~12 min
+      </p>
+      <h1 className="mt-3 text-center text-2xl font-bold text-total-navy-dark">
+        Start with a conversation
+      </h1>
+      <p className="mt-2 text-center text-sm text-total-gray">
+        Five short parts. Some you answer, one you ask, two are cards you pick.
+      </p>
+
+      <form
+        className="mt-6 flex flex-1 flex-col gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (canBegin) onBegin({ fullName, email, program, location });
+        }}
+      >
+        <input
+          className="rounded-xl border border-total-navy/20 px-4 py-3 text-sm outline-none focus:border-total-navy"
+          placeholder="Full name"
+          value={fullName}
+          onChange={(e) => setFullName(e.target.value)}
+        />
+        <input
+          className="rounded-xl border border-total-navy/20 px-4 py-3 text-sm outline-none focus:border-total-navy"
+          placeholder="Email (results go here)"
+          type="email"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+        />
+        <Toggle options={["Senior English", "SIMPLE IELTS"]} value={program} onChange={setProgram} />
+        <Toggle options={["At center", "At home"]} value={location} onChange={setLocation} />
+
+        <div className="mt-auto pt-4">
+          <PrimaryButton type="submit" disabled={!canBegin}>
+            Begin →
+          </PrimaryButton>
+        </div>
+      </form>
+    </div>
+  );
+}

@@ -1,0 +1,52 @@
+"""Service configuration and the version stamps the traceability file needs.
+
+Spec §8 requires every released result to record which rubric, mapping table,
+model and prompt produced it. Those versions live here so a result can always
+be traced back to the exact logic that scored it — bump them whenever the
+corresponding artefact changes.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env", override=True)
+
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
+
+# Gemini handles transcription, grading and (for now) pronunciation. Grading
+# runs at temperature 0 per spec §5.3.
+TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", "gemini-2.5-flash")
+GRADER_MODEL = os.getenv("GRADER_MODEL", "gemini-2.5-pro")
+GRADER_TEMPERATURE = 0.0
+
+# Per-call ceiling, and a ceiling for the whole scoring run. A request with no
+# timeout can hang indefinitely, which for a candidate means staring at a
+# "Marking…" screen that will never resolve — better to fail and say so, since
+# the audio is already stored and the test can simply be rescored.
+GEMINI_TIMEOUT_MS = int(os.getenv("GEMINI_TIMEOUT_MS", "120000"))
+SCORING_TIMEOUT_SECONDS = float(os.getenv("SCORING_TIMEOUT_SECONDS", "300"))
+
+# Version stamps (spec §8 traceability).
+RUBRIC_VERSION = "placeholder-0.1"  # bump when real rubric texts land
+MAPPING_TABLE_VERSION = "natgeo-correlation-1.0"
+PROMPT_VERSION = "2026-07-12.1"
+
+STORAGE_DIR = Path(os.getenv("STORAGE_DIR", BASE_DIR / "storage"))
+DB_PATH = STORAGE_DIR / "sessions.db"
+
+# Audio-quality floors (spec §6 hold triggers). Deliberately lenient for v1 —
+# tune against real recordings before these gate anything for real.
+MIN_SNR_DB = 10.0
+MAX_CLIPPING_RATIO = 0.01
+MIN_PART_SPEECH_SECONDS = 3.0
+
+# Spec §3: only pauses at or above this length are inventoried.
+PAUSE_THRESHOLD_SECONDS = 0.5
+
+# Spec §6: any grader self-reporting below this on any criterion holds the result.
+MIN_GRADER_CONFIDENCE = 0.6

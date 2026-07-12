@@ -1,0 +1,20 @@
+# Secrets — the real keys live in .env, never in the repo
+.env
+.env.*.local
+
+# Candidate data: recordings, transcripts and scores, all tied to a real name
+# and email. Never commit it. (Spec §8 wants the audio purged on a retention
+# policy anyway — see storage.purge_expired_audio.)
+api/storage/
+recordings/
+
+# Dependencies and build output
+node_modules/
+.next/
+.venv/
+__pycache__/
+*.pyc
+
+# Tooling
+.ruff_cache/
+.DS_Store

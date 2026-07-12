@@ -1,0 +1,100 @@
+import type { CandidateInfo } from "@/components/test-steps/welcome-step";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8000";
+
+export interface Evidence {
+  indicator: string;
+  evidence: string;
+}
+
+export interface CriterionScore {
+  score: number;
+  confidence: number;
+  cited_evidence: Evidence[];
+}
+
+export interface ScoreResult {
+  session_id: string;
+  held: boolean;
+  hold_reasons: string[];
+  pathways: Record<string, CriterionScore | number | string> & {
+    total: number;
+    level: string;
+  };
+  ielts: {
+    fluency_coherence: CriterionScore;
+    lexical_resource: CriterionScore;
+    grammatical_range_accuracy: CriterionScore;
+    pronunciation: CriterionScore;
+    overall_band: number;
+  };
+  feedback: {
+    strongest: string;
+    priorities: { criterion: string; band: number; advice: string[] }[];
+  };
+  rubric_version: string;
+  grader_model: string;
+}
+
+export async function createSession(candidate: CandidateInfo): Promise<string> {
+  const res = await fetch(`${API_BASE}/sessions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      full_name: candidate.fullName,
+      email: candidate.email,
+      program: candidate.program,
+      location: candidate.location,
+    }),
+  });
+  if (!res.ok) throw new Error(`Could not start the session (${res.status})`);
+  const data = await res.json();
+  return data.session_id as string;
+}
+
+/** Uploaded as soon as each part finishes, so a connection drop late in the
+ * test doesn't cost the parts already recorded. A part may be several clips
+ * (Part 1 is four questions); the server joins them into one turn. */
+export async function uploadPart(
+  sessionId: string,
+  partId: string,
+  prompt: string,
+  blobs: Blob[]
+): Promise<void> {
+  const form = new FormData();
+  form.append("prompt", prompt);
+  blobs.forEach((blob, i) => form.append("audio", blob, `${partId}_${i}.webm`));
+
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/parts/${partId}`, {
+    method: "POST",
+    body: form,
+  });
+  if (!res.ok) throw new Error(`Upload of ${partId} failed (${res.status})`);
+}
+
+/** Scoring runs transcription, feature extraction and two graders, so it takes
+ * tens of seconds — but never longer than this. A request with no ceiling can
+ * hang for good, and the candidate would sit watching a "Marking…" screen that
+ * never resolves. */
+const SCORING_TIMEOUT_MS = 5 * 60 * 1000;
+
+export async function scoreSession(sessionId: string): Promise<ScoreResult> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}/sessions/${sessionId}/score`, {
+      method: "POST",
+      signal: AbortSignal.timeout(SCORING_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "TimeoutError") {
+      throw new Error("Marking is taking longer than expected. A teacher will score this test.");
+    }
+    throw new Error("We couldn't reach the marking service.");
+  }
+
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.detail ?? `Marking failed (${res.status}).`);
+  }
+  return res.json();
+}
