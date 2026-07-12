@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -27,7 +28,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from app.config import SCORING_TIMEOUT_SECONDS
+from app.config import (
+    ALLOWED_ORIGINS,
+    GOOGLE_API_KEY,
+    SCORING_TIMEOUT_SECONDS,
+    STORAGE_DIR,
+)
 from app.services import coaching as coaching_service
 from app.services import voice_token as voice_token_service
 from app.services import gemini, pipeline, storage
@@ -46,14 +52,47 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     storage.init()
+    _warn_about_misconfiguration()
     yield
+
+
+def _warn_about_misconfiguration() -> None:
+    """Shout on startup about the things that otherwise fail silently later.
+
+    Each of these deploys fine and then breaks on the first real request, at
+    which point the browser reports something misleading — a missing ffmpeg
+    surfaces as a 500 dressed up as a CORS error, and a missing origin surfaces
+    as a CORS error that isn't one.
+    """
+    if shutil.which("ffmpeg") is None:
+        logger.error(
+            "ffmpeg is NOT installed. Every recording passes through it — uploads "
+            "will fail. Deploy the Dockerfile rather than a bare Python runtime."
+        )
+
+    if not GOOGLE_API_KEY:
+        logger.error("GOOGLE_API_KEY is not set. Nothing can be transcribed or scored.")
+
+    if all("localhost" in origin for origin in ALLOWED_ORIGINS):
+        logger.warning(
+            "ALLOWED_ORIGINS is still only localhost (%s). A deployed web app will "
+            "be blocked, and the browser will call it a CORS error.",
+            ", ".join(ALLOWED_ORIGINS),
+        )
+
+    if STORAGE_DIR == Path(__file__).resolve().parent.parent / "storage":
+        logger.warning(
+            "STORAGE_DIR is the default (%s). In a container this is ephemeral: "
+            "every deploy destroys every recording and score. Point it at a mounted disk.",
+            STORAGE_DIR,
+        )
 
 
 app = FastAPI(title="TOTAL Speaking Placement API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://localhost:3010"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -69,6 +108,19 @@ async def unhandled_error(request: Request, exc: Exception) -> JSONResponse:
     """
     logger.exception("Unhandled error on %s %s", request.method, request.url.path)
     return JSONResponse({"detail": f"{type(exc).__name__}: {exc}"}, status_code=500)
+
+
+@app.get("/health")
+def health() -> dict:
+    """Readiness, and an honest one — it reports the things that make the app
+    useless rather than just that the process is up."""
+    return {
+        "ok": True,
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+        "google_api_key": bool(GOOGLE_API_KEY),
+        "storage_dir": str(STORAGE_DIR),
+        "allowed_origins": ALLOWED_ORIGINS,
+    }
 
 
 class CandidateIn(BaseModel):

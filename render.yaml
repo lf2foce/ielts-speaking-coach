@@ -1,0 +1,40 @@
+# Render blueprint. Point Render at this repo and it reads this file, rather than
+# you clicking through the settings and discovering the disk was the one thing you
+# had to remember.
+#
+# The web app is NOT here — it goes on Vercel. See docs/DEPLOYMENT.md.
+
+services:
+  - type: web
+    name: total-speaking-api
+    runtime: docker
+    # Docker, not the native Python runtime, because the app needs ffmpeg and the
+    # managed runtimes don't have it and won't let you install it. See the
+    # Dockerfile.
+    rootDir: api
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+
+    # NOT free. A free instance has no disk and spins down when idle — and it is
+    # the disk that matters: without one, every deploy and every idle timeout
+    # silently destroys every recording and every score. A lost test means a
+    # student has to come back and sit it again.
+    plan: starter
+
+    disk:
+      name: storage
+      mountPath: /var/data # the Dockerfile points STORAGE_DIR here
+      sizeGB: 10 # ~10-20 MB per test; 10 GB is roughly 500-1000 sittings
+
+    envVars:
+      - key: GOOGLE_API_KEY
+        sync: false # set it in the dashboard; never commit it
+
+      - key: ALLOWED_ORIGINS
+        # The deployed web app's origin. Get this wrong and every call fails,
+        # and the browser reports a CORS error rather than the config mistake it
+        # is. Comma-separated; no trailing slash.
+        value: https://your-app.vercel.app
+
+      - key: STORAGE_DIR
+        value: /var/data

@@ -69,18 +69,69 @@ you pick. On a VPS this is just the disk, and you get it for free.
 
 ---
 
-## What to actually use
+## Deploying: API on Render, web on Vercel
 
-**`web/` → Vercel.** A normal Next.js client. Set `NEXT_PUBLIC_API_BASE` to the
-API's public URL.
+The API goes up first — the web app needs its URL.
 
-**`api/` → anything with a persistent disk.** Render, Fly.io, Cloud Run with a
-volume, or a plain VPS (Hetzner, DigitalOcean). No special networking needed.
+### 1. The API, on Render
 
-Also required on the host:
-- **ffmpeg** on `PATH` (browsers record webm/opus; nothing downstream reads it)
-- `GOOGLE_API_KEY` in the environment
-- CORS: add the deployed web origin to `allow_origins` in `app/main.py`
+Render reads [`render.yaml`](../render.yaml): **New → Blueprint**, point it at the
+repo. Three things in that file are not defaults, and each one is a mistake
+someone has already made:
+
+**It builds from the Dockerfile, not Render's Python runtime.** The app needs
+`ffmpeg` — every recording the browser makes is webm/opus, which neither Gemini
+nor the feature extractor can read. Managed Python runtimes don't ship ffmpeg and
+won't let you install it, so the app would deploy green and then 500 on the first
+upload.
+
+**It is on a paid plan, with a disk.** Not to be generous — a free instance has no
+disk and spins down when idle, and *the disk is the whole point*. Without one,
+every deploy and every idle timeout silently destroys every recording and every
+score. A lost test is not lost data; it is a student who has to come back and sit
+it again.
+
+**`ALLOWED_ORIGINS` must be your Vercel URL.** Set it in the dashboard once you
+have one (below). Leave it wrong and every call fails — and the browser reports it
+as a CORS error, which sends you hunting for a CORS bug that isn't there.
+
+Set `GOOGLE_API_KEY` in the dashboard (`sync: false` in the blueprint keeps it out
+of the repo).
+
+Then check `https://<your-api>.onrender.com/health`. It tells you the four things
+that actually matter:
+
+```json
+{ "ok": true, "ffmpeg": true, "google_api_key": true,
+  "storage_dir": "/var/data", "allowed_origins": ["https://…"] }
+```
+
+`ffmpeg: false` or `google_api_key: false` means the app is up and useless. The
+startup logs say so too, loudly.
+
+### 2. The web app, on Vercel
+
+Import the repo, then:
+
+- **Root Directory:** `web`
+- **Environment variable:** `NEXT_PUBLIC_API_BASE` = `https://<your-api>.onrender.com`
+  (no trailing slash)
+
+Everything else is a normal Next.js build.
+
+### 3. Close the loop
+
+Go back to Render and set `ALLOWED_ORIGINS` to the Vercel URL Vercel just gave
+you, then redeploy. The API has to be told who's allowed to call it, and it cannot
+know that until the front end exists.
+
+### What to check before letting a student near it
+
+- `/health` reports `ffmpeg: true` and `google_api_key: true`
+- A practice conversation connects and the model speaks
+- **Redeploy, then load a previous result.** If it's gone, the disk isn't mounted,
+  and you have just found that out with your own test rather than with someone's
+  placement.
 
 ---
 

@@ -45,6 +45,18 @@ PROMPT_VERSION = "2026-07-12.1"
 STORAGE_DIR = Path(os.getenv("STORAGE_DIR", BASE_DIR / "storage"))
 DB_PATH = STORAGE_DIR / "sessions.db"
 
+# The web app's origin(s), comma-separated. The deployed front end lives on a
+# different host from the API, so its origin has to be allowed explicitly —
+# forget it and every call fails, and the browser reports it as a CORS error
+# rather than as the configuration mistake it is.
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "ALLOWED_ORIGINS", "http://localhost:3000,http://localhost:3010"
+    ).split(",")
+    if origin.strip()
+]
+
 # Audio-quality floors (spec §6 hold triggers). Deliberately lenient for v1 —
 # tune against real recordings before these gate anything for real.
 MIN_SNR_DB = 10.0
