@@ -53,7 +53,17 @@ export class LiveConversation {
   }
 
   async start({ systemInstruction, opening, voice = "Kore", handlers }: LiveOptions) {
+    // Starting takes four awaits — token, speaker, socket, mic — and `stop()`
+    // can land in any of the gaps between them. React runs effects twice in
+    // development, so it reliably does: the first instance is torn down while
+    // it's still connecting.
+    //
+    // If `start()` ignores that, the abandoned instance finishes connecting
+    // anyway and starts talking — two Gemini sessions, both speaking, over each
+    // other. So every await is followed by a check, and anything already opened
+    // is closed on the way out.
     const { token, model } = await fetchVoiceToken();
+    if (this.closed) return;
 
     // The ephemeral token is passed where the SDK expects an API key. It is
     // single-use and expires in a minute, so a leaked one is worth nothing.
@@ -63,8 +73,12 @@ export class LiveConversation {
     });
 
     await this.speaker.start();
+    if (this.closed) {
+      this.speaker.stop();
+      return;
+    }
 
-    this.session = await ai.live.connect({
+    const session = await ai.live.connect({
       model,
       config: {
         responseModalities: [Modality.AUDIO],
@@ -85,12 +99,23 @@ export class LiveConversation {
         },
       },
       callbacks: {
-        onopen: () => handlers.onOpen?.(),
-        onmessage: (message: LiveServerMessage) => this.handleMessage(message, handlers),
-        onerror: (e: ErrorEvent) => handlers.onError?.(e.message || "The connection failed."),
-        onclose: () => handlers.onClose?.(),
+        // Guarded too: a socket that opens after teardown must not drive the UI
+        // of the instance that replaced it.
+        onopen: () => !this.closed && handlers.onOpen?.(),
+        onmessage: (message: LiveServerMessage) =>
+          !this.closed && this.handleMessage(message, handlers),
+        onerror: (e: ErrorEvent) =>
+          !this.closed && handlers.onError?.(e.message || "The connection failed."),
+        onclose: () => !this.closed && handlers.onClose?.(),
       },
     });
+
+    if (this.closed) {
+      session.close();
+      this.speaker.stop();
+      return;
+    }
+    this.session = session;
 
     await this.mic.start((pcm16) => {
       if (this.closed) return;
@@ -98,6 +123,13 @@ export class LiveConversation {
         audio: { data: arrayBufferToBase64(pcm16), mimeType: "audio/pcm;rate=16000" },
       });
     });
+
+    if (this.closed) {
+      // getUserMedia succeeded after teardown — release the mic, or the browser
+      // keeps showing a recording indicator for a conversation nobody is having.
+      this.stopInternals();
+      return;
+    }
 
     // Nudge the model into speaking first. Without this it waits, and the learner
     // is left staring at a silent screen wondering if it's broken.
@@ -137,8 +169,13 @@ export class LiveConversation {
   }
 
   stop(): void {
-    if (this.closed) return;
+    // Set first, so a `start()` still mid-flight sees it at its next await and
+    // bails out instead of connecting into the void.
     this.closed = true;
+    this.stopInternals();
+  }
+
+  private stopInternals(): void {
     this.mic.stop();
     this.speaker.stop();
     try {

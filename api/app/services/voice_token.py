@@ -25,10 +25,23 @@ from app.config import GOOGLE_API_KEY, LIVE_MODEL
 
 logger = logging.getLogger(__name__)
 
-# Long enough for the browser to open its socket, short enough that a leaked
-# token is worthless. One use, then it's spent.
-TOKEN_TTL_SECONDS = 60
-SESSION_TTL_SECONDS = 1800
+# These two are easy to mistake for each other, and getting them the wrong way
+# round breaks the app in both directions at once — so, plainly:
+#
+#   NEW_SESSION_WINDOW — how long the token can be used to OPEN a conversation.
+#       Kept short: a token that leaks is worthless a minute later. This is the
+#       security-relevant one.
+#
+#   SESSION_LIFETIME — how long a conversation, once open, may keep talking.
+#       This is the length of the call. Set it to 60s (mistaking it for the
+#       window above) and every conversation dies mid-sentence at 0:58.
+#
+# Note: Gemini drops the socket every ~10 minutes unless the client implements
+# session resumption. It isn't implemented here — a practice conversation that
+# long simply ends, and the learner still gets their feedback, because the
+# recording is made in the browser and doesn't depend on the socket.
+NEW_SESSION_WINDOW_SECONDS = 60
+SESSION_LIFETIME_SECONDS = 30 * 60
 
 
 def _create_token() -> types.AuthToken:
@@ -47,8 +60,9 @@ def _create_token() -> types.AuthToken:
         return client.auth_tokens.create(
             config={
                 "uses": 1,
-                "expire_time": now + timedelta(seconds=TOKEN_TTL_SECONDS),
-                "new_session_expire_time": now + timedelta(seconds=SESSION_TTL_SECONDS),
+                "expire_time": now + timedelta(seconds=SESSION_LIFETIME_SECONDS),
+                "new_session_expire_time": now
+                + timedelta(seconds=NEW_SESSION_WINDOW_SECONDS),
                 "http_options": {"api_version": "v1alpha"},
             }
         )
