@@ -13,13 +13,16 @@ Nothing is scored and nothing is decided. Afterwards you get specific feedback:
 the words that didn't land, the grammar to fix, what to work on next.
 
 ```
-web/    Next.js — the test, and the practice conversation
-api/    FastAPI — scoring, the live examiner, and the practice coach   ← must be running
+web/    Next.js — the test, the practice conversation, and the live audio
+api/    FastAPI — scoring and coaching. Plain HTTP.   ← must be running
 docs/   The marking spec, the architecture, and how to deploy it
 ```
 
-One backend. The live conversation parts and the scoring pipeline are the same
-service — see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+The live conversations run **browser ↔ Gemini directly** over a WebSocket; the
+audio never passes through `api/`, which only mints a token and receives the
+recording afterwards. That is why the API deploys anywhere — and why the same
+approach will work unchanged in a React Native app. See
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) §2.
 
 ## Running it
 
@@ -98,8 +101,9 @@ used for real placement.
 
 ## Deploying
 
-Don't pick a platform before reading [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
-The live conversation is real WebRTC, which means the API **cannot be serverless**,
-wants **one instance** (or sticky routing), and needs **inbound UDP** — which rules
-out Vercel Functions, Lambda, Render and Railway for the API. The web app is happy
-on Vercel; the API wants a plain VM.
+The API is plain HTTP and will run anywhere — Render, Fly.io, Cloud Run, a VPS.
+The one thing that matters: **`api/storage/` must sit on a disk that survives
+restarts.** On ephemeral storage, every deploy silently destroys every recording
+and score — and a lost test means a student has to come back and sit it again.
+
+See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).

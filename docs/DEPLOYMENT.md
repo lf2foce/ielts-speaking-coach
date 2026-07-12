@@ -1,73 +1,81 @@
 # Deployment
 
-Read this **before** picking a platform. The service has two constraints that
-rule out most of the obvious choices, and both of them are cheap to design around
-now and expensive to discover after you've built a pipeline around the wrong one.
+The API is **plain HTTP**. It will run anywhere that runs a container: Render,
+Fly.io, Cloud Run, a VPS, whatever you like.
+
+That is not an accident, and it is worth understanding why — because the obvious
+way to build the live conversations takes it away.
 
 ---
 
-## What the data actually lives in
+## The one design decision that made this easy
+
+The live conversations (Part 2's examiner, the practice partner) run **browser ↔
+Gemini Live over a WebSocket**. The audio never touches this server. It only:
+
+1. mints a short-lived token so the browser can open that line
+   (`app/services/voice_token.py`), and
+2. receives the **recording** afterwards, like every other part.
+
+The alternative — and the one this project built first — is to put the server in
+the middle of the audio: pipecat holding a **WebRTC** connection, receiving the
+stream, talking to Gemini on the browser's behalf. It works. It is also what
+imposed all of this:
+
+| | Server-side WebRTC | Browser-direct (now) |
+|---|---|---|
+| Transport | WebRTC / **UDP** | WebSocket / **443** |
+| Serverless | **impossible** — a call lives for minutes in process memory | fine |
+| Instances | **one** — ICE candidates must reach the process that answered the offer | any number |
+| Render, Railway | **no** — HTTP only, no inbound UDP | yes |
+| Image | ~650 MB (aiortc + ONNX runtime) | **~63 MB** |
+| React Native | needs `react-native-webrtc` | a plain WebSocket |
+
+Three deployment constraints and 600 MB — bought with a capability nothing in the
+app was using. The scoring and the coaching are both **post-hoc**: they read a
+file, not a stream. The server never needed to hear the conversation live.
+
+The code is kept, unplugged, in `api/app/_parked_pipecat/`, with the five things
+that would justify plugging it back in (phone practice and group classes are the
+realistic ones). Read that before you assume you need it — the pause-taxonomy gap
+in particular looks like it needs a live pipeline and does not.
+
+---
+
+## What the data lives in
 
 | | Today | Why it's fine, for now |
 |---|---|---|
 | **Database** | SQLite — one file, `api/storage/sessions.db` | A placement test at one language centre is not a high-write workload. SQLite is a real database, not a toy. |
 | **Audio** | WAV files on local disk, `api/storage/audio/{session}/` | ~1.5 MB per practice conversation; a full 5-part test is more like 10–20 MB. |
 
-Both are **on the server's own disk**. That single fact drives everything below.
+Both live **on the server's own disk**, and that is the one thing you still have
+to be careful about.
 
----
+## The disk must survive restarts
 
-## Constraint 1 — this cannot be serverless
+SQLite is not the risk. **Ephemeral storage is.**
 
-Not "shouldn't". **Cannot.**
+"It's only lost on a restart" sounds tolerable until you count how often a
+restart happens: every deploy, every crash, every platform migration, and — on a
+free tier — every time the service idles out. So "only on a restart" means "every
+time you ship".
 
-Part 2 and practice mode are live WebRTC calls. The bot holds an open connection
-and a Gemini Live session in process memory for the length of the conversation —
-minutes. Serverless platforms end the process when the request returns, which is
-the moment the conversation would begin.
+And what's lost isn't rows. It's a student's test. There is no recovering it: no
+audio, no transcript, no score. They have to come back and sit it again.
 
-Ruled out for `api/`: **Vercel Functions, AWS Lambda, Cloudflare Workers**, and
-Cloud Run in its default request-scoped mode.
-
-(`web/` is a normal Next.js app and is perfectly happy on Vercel. It's the client.)
-
-## Constraint 2 — one instance, or sticky routing
-
-`SmallWebRTCRequestHandler` is a **per-process** object. The browser first POSTs
-its SDP offer, then PATCHes ICE candidates as they trickle in — and those PATCHes
-must reach **the same process** that answered the offer. Two instances behind a
-round-robin load balancer means ICE candidates land on a process that has never
-heard of that peer connection, and the call quietly fails to connect.
-
-So: **run one instance**, or configure sticky sessions. One instance is fine —
-each conversation is one WebRTC peer connection and one Gemini session, and a
-modest VM handles a language centre's concurrency without noticing.
-
-## Constraint 3 — WebRTC needs UDP
-
-`aiortc` carries media over UDP. A platform that only exposes HTTP/TCP will let
-the handshake succeed and then never pass audio — the worst possible failure,
-because it looks like it's working.
-
-This rules out (or at minimum complicates, via a TURN server): **Render,
-Railway**, and most HTTP-only PaaS.
+So: attach a **persistent disk / volume** for `api/storage/`, on whatever platform
+you pick. On a VPS this is just the disk, and you get it for free.
 
 ---
 
 ## What to actually use
 
-**`web/` → Vercel.** It's a static-ish Next.js client. Set
-`NEXT_PUBLIC_API_BASE` to the API's public URL.
+**`web/` → Vercel.** A normal Next.js client. Set `NEXT_PUBLIC_API_BASE` to the
+API's public URL.
 
-**`api/` → a long-lived container or VM with a persistent disk and inbound UDP.**
-
-- **A plain VPS** (Hetzner, DigitalOcean) — full network control, a real disk,
-  nothing to fight. The boring choice, and the right one to start with.
-- **Fly.io** — supports UDP and persistent volumes; the easiest managed option
-  that doesn't break WebRTC.
-
-Whatever you pick, the disk holding `api/storage/` must **survive restarts**. On
-ephemeral storage every restart silently destroys every recording and score.
+**`api/` → anything with a persistent disk.** Render, Fly.io, Cloud Run with a
+volume, or a plain VPS (Hetzner, DigitalOcean). No special networking needed.
 
 Also required on the host:
 - **ffmpeg** on `PATH` (browsers record webm/opus; nothing downstream reads it)

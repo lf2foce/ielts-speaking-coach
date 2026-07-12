@@ -38,51 +38,61 @@ be the thing that measures.**
 
 ---
 
-## 2. Two services, and why not three
+## 2. Two services, and no audio in the middle
 
 ```
-┌──────────────┐   audio per part (HTTP)   ┌──────────────────────────────┐
-│   web/       │ ────────────────────────► │   api/  (FastAPI)            │
-│   Next.js 16 │ ◄──────────────────────── │                              │
-│              │   score · coaching        │  ┌────────────────────────┐  │
-│  the test    │                           │  │ measure → grade → gate │  │
-│  + practice  │   live audio (WebRTC)     │  └────────────────────────┘  │
-│              │ ◄════════════════════════►│  ┌────────────────────────┐  │
-└──────────────┘                           │  │ realtime/ — pipecat    │  │
-                                           │  │ Part 2 · practice      │  │
-                                           │  └────────────────────────┘  │
-                                           └──────────────┬───────────────┘
-                                                          │
-                                             ┌────────────▼────────────┐
-                                             │  Gemini                 │
-                                             │  transcribe · grade     │
-                                             │  Live (speech-to-speech)│
-                                             └─────────────────────────┘
+┌──────────────┐   token · recordings · score   ┌────────────────────────┐
+│   web/       │ ─────────── HTTP ────────────► │   api/  (FastAPI)      │
+│   Next.js 16 │ ◄──────────────────────────────│                        │
+│              │                                │  measure → grade → gate│
+│  the test    │                                │  measure → coach       │
+│  + practice  │                                └───────────┬────────────┘
+│              │                                            │ HTTP
+│              │        live audio (WebSocket)   ┌──────────▼───────────┐
+│              │ ◄═════════════════════════════► │  Gemini              │
+└──────────────┘                                 │  Live · transcribe   │
+                                                 │  grade · coach       │
+                                                 └──────────────────────┘
+
+   The live audio goes browser ↔ Gemini directly. It never touches api/,
+   which is why api/ is plain HTTP and deploys anywhere. See §2.
 ```
 
 **`web/`** owns what the person experiences: reading questions aloud, recording,
 keeping time, and the live conversation UI. It holds no scoring logic at all — it
 doesn't know what a band is.
 
-**`api/`** owns everything else: every number that reaches a student, and every
-live conversation. It is deliberately the only place a score is produced, so there
-is exactly one thing to audit.
+**`api/`** owns every number that reaches a student. It is deliberately the only
+place a score is produced, so there is exactly one thing to audit. It never hears
+a conversation — it reads the recording of one.
 
-### Why the conversation lives in the same service
+### The audio does not pass through the server, and that is the point
 
-Pipecat and FastAPI are not alternatives — pipecat *runs on* a FastAPI server.
-The real question was never "which framework", it was "how many things do we
-deploy". The scoring API and the conversation bot were briefly separate services;
-they are now one, because two backends is a real, permanent operational cost paid
-every day, in exchange for a scaling flexibility this project doesn't need.
+The live conversations run **browser ↔ Gemini Live over a WebSocket**. This
+service only mints the token that lets the browser open that line, and takes
+delivery of the recording afterwards.
 
-The cost of merging is honest and visible: the service carries a WebRTC stack
-(`aiortc`) and an ONNX runtime (Silero VAD) it would otherwise never touch, and
-the image goes from 63 MB to ~650 MB. For one server, that is a fine trade.
+The obvious alternative — and the one this project built first — is to sit the
+server in the middle of the audio: pipecat holding a **WebRTC** connection,
+receiving the stream, talking to Gemini on the browser's behalf. It works. It also
+costs three deployment constraints (no serverless, one instance, inbound UDP) and
+600 MB of dependencies.
 
-It also imposes real constraints on where this can run — the API cannot be
-serverless, wants one instance, and needs inbound UDP. See
-[`DEPLOYMENT.md`](./DEPLOYMENT.md) before choosing a host.
+The question that settles it is short:
+
+> **Does the server need the *stream*, or only the *recording*?**
+
+Everything here is post-hoc. The graders read a file. The coach reads a file. Even
+the biggest open gap — the pause taxonomy (§3), which needs word-level timings —
+is solved by running a word-timestamped STT over the **stored WAV**, not by
+listening live. Nothing in this app needs the stream.
+
+So the server doesn't take it. The parked implementation and the five things that
+*would* need the stream are in
+[`api/app/_parked_pipecat/README.md`](../api/app/_parked_pipecat/README.md).
+
+A useful side effect: a WebSocket is a WebSocket. The same approach works
+unchanged in React Native — no `react-native-webrtc`, no native module.
 
 ---
 
@@ -135,7 +145,7 @@ From the "2a" wireframe. The structure is **not** classic IELTS Speaking — don
 | Welcome | `welcome-step.tsx` | — | name, email, program, location |
 | Warm-up | `sequential-qa.tsx` | **no** | 2 fixed questions; doubles as the mic check |
 | Part 1 · Icebreakers | `sequential-qa.tsx` | 0–3 | one set of 4, rotated per sitting |
-| Part 2 · Surprise me | `part2-step.tsx` | 0–3 | **role reversal** — the candidate *asks* 2–3 questions of a **live AI examiner** over WebRTC. The only part that is a conversation, and the only one recorded server-side. |
+| Part 2 · Surprise me | `part2-step.tsx` | 0–3 | **role reversal** — the candidate *asks* 2–3 questions of a **live AI examiner** (Gemini Live, browser-direct). The only part that is a conversation — but the browser records their mic and uploads it like any other part, so the scoring pipeline never learns it was different. |
 | Part 3 · Pick a card | `part3-pick-step.tsx` → `timed-speak-step.tsx` | 0–3 | pick 1 of 4 topic pairs; 1 min prep, 1 min talk |
 | Part 4 · Discussion | `sequential-qa.tsx` | 0–3 | fixed topic, 2 of 3 questions |
 | Part 5 · Lucky draw | `part5-draw-step.tsx` → `timed-speak-step.tsx` | 0–3 | random card from a deck of 8; up to 2 min |
@@ -459,11 +469,25 @@ the spec's rules and the graders depend on them.
 Also update `LEVEL_BANDS` in `graders/pathways.py` to match the real mapping
 table — it currently mirrors the placeholder.
 
-### Working on the live parts (pipecat)
+### Working on the live parts
 
-`api/app/realtime/` is pipecat. Read `api/AGENTS.md` before touching it — it is
-pipecat's own guidance, and it is not boilerplate. Two of its rules earned their
-place here the hard way:
+They live in `web/src/lib/gemini-live/` — the browser holds the WebSocket, so the
+conversation code is client-side. `api/` only mints the token.
+
+Two details there are load-bearing and easy to undo by accident:
+
+- **The VAD is tuned for learners.** `endOfSpeechSensitivity: LOW` and
+  `silenceDurationMs: 1200`. A beginner pauses two seconds to hunt for a word; a
+  trigger-happy VAD cuts in on them mid-thought, which is humiliating and teaches
+  them to rush. Do not "fix" the latency by tightening these.
+- **The audio worklets are not boilerplate.** The playback one primes a jitter
+  buffer before starting, and fades out over 15 ms when interrupted rather than
+  cutting — the difference between a natural stop and an audible click. They came
+  from a production voice app; don't rewrite them casually.
+
+If you ever plug the server-side WebRTC version back in (`app/_parked_pipecat/`),
+read `api/AGENTS.md` first — it is pipecat's own guidance, and it is not
+boilerplate. Two of its rules earned their place the hard way:
 
 - **Don't write a pipecat API from memory.** Run
   `uvx pipecat-ai-context-hub check-deprecation <Symbol>` first. `EndTaskFrame`

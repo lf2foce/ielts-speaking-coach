@@ -2455,11 +2455,15 @@ dependencies = [
     { name = "fastapi" },
     { name = "google-genai" },
     { name = "numpy" },
-    { name = "pipecat-ai", extra = ["google", "webrtc"] },
     { name = "pydantic" },
     { name = "python-dotenv" },
     { name = "python-multipart" },
     { name = "uvicorn", extra = ["standard"] },
+]
+
+[package.optional-dependencies]
+webrtc = [
+    { name = "pipecat-ai", extra = ["google", "webrtc"] },
 ]
 
 [package.metadata]
@@ -2467,12 +2471,13 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "google-genai", specifier = ">=1.0" },
     { name = "numpy", specifier = ">=2.0" },
-    { name = "pipecat-ai", extras = ["google", "silero", "webrtc"], specifier = ">=1.5.0" },
+    { name = "pipecat-ai", extras = ["google", "silero", "webrtc"], marker = "extra == 'webrtc'", specifier = ">=1.5.0" },
     { name = "pydantic", specifier = ">=2.9" },
     { name = "python-dotenv", specifier = ">=1.0" },
     { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32" },
 ]
+provides-extras = ["webrtc"]
 
 [[package]]
 name = "tqdm"

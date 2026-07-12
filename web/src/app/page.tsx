@@ -49,10 +49,6 @@ export default function Home() {
   const [pickedTopic, setPickedTopic] = useState<CardTopic | null>(null);
   const [result, setResult] = useState<ScoreResult | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // State as well as a ref: Part 2 renders against it (the examiner bot can't
-  // join a session it hasn't been told about), while the upload path reads the
-  // ref from inside callbacks that would otherwise close over a stale value.
-  const [sessionId, setSessionId] = useState<string | null>(null);
 
   const sessionIdRef = useRef<string | null>(null);
   const clipsRef = useRef<RecordedClip[]>([]);
@@ -64,24 +60,27 @@ export default function Home() {
    * their test. Each upload is tracked so scoring can wait for all of them —
    * scoring a session whose last part is still in flight would grade a test
    * that is missing its final answer. */
-  const sendPart = (partId: string, prompt: string, clips: (RecordedClip | null)[]) => {
-    const kept = clips.filter((c): c is RecordedClip => c !== null);
-    clipsRef.current.push(...kept);
-    if (kept.length === 0) return;
+  const sendBlobs = (partId: string, prompt: string, blobs: Blob[]) => {
+    if (blobs.length === 0) return;
 
     const upload = (async () => {
       // The session POST may still be in flight when the first part finishes.
       const sessionId = await sessionReadyRef.current;
       if (!sessionId) return;
-      await uploadPart(
-        sessionId,
-        partId,
-        prompt,
-        kept.map((c) => c.blob)
-      );
+      await uploadPart(sessionId, partId, prompt, blobs);
     })().catch((err) => setError(err instanceof Error ? err.message : String(err)));
 
     uploadsRef.current.push(upload);
+  };
+
+  const sendPart = (partId: string, prompt: string, clips: (RecordedClip | null)[]) => {
+    const kept = clips.filter((c): c is RecordedClip => c !== null);
+    clipsRef.current.push(...kept);
+    sendBlobs(
+      partId,
+      prompt,
+      kept.map((c) => c.blob)
+    );
   };
 
   const beginTest = async (info: CandidateInfo) => {
@@ -102,7 +101,6 @@ export default function Home() {
     sessionReadyRef.current = createSession(info).then(
       (id) => {
         sessionIdRef.current = id;
-        setSessionId(id);
         return id;
       },
       (err) => {
@@ -141,7 +139,6 @@ export default function Home() {
     uploadsRef.current = [];
     sessionIdRef.current = null;
     sessionReadyRef.current = null;
-    setSessionId(null);
     setResult(null);
     setError(null);
     setContent(null);
@@ -186,13 +183,19 @@ export default function Home() {
       )}
 
       {step === "part2" && (
-        // The only part with no upload: the examiner bot records the
-        // candidate's side of the call server-side and stores it as part_2
-        // itself, so by the time this screen closes the evidence is already in.
+        // A conversation rather than a recording — but it still uploads like
+        // one. The browser records the candidate's mic while they talk to the
+        // examiner, so the scoring pipeline never learns this part was different.
         <Part2Step
-          sessionId={sessionId}
           claim={content.surpriseMePrompt}
-          onComplete={() => setStep("part3-pick")}
+          onComplete={(recording) => {
+            sendBlobs(
+              "part_2",
+              `Surprise me — the candidate asks the examiner about: ${content.surpriseMePrompt}`,
+              recording ? [recording] : []
+            );
+            setStep("part3-pick");
+          }}
         />
       )}
 

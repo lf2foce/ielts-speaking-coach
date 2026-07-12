@@ -57,6 +57,15 @@ export interface PracticeReview {
   };
 }
 
+/** A short-lived, single-use credential for the browser's own line to Gemini.
+ * The real API key stays on the server — a key in client JavaScript is a key on
+ * the internet. */
+export async function fetchVoiceToken(): Promise<{ token: string; model: string }> {
+  const res = await fetch(`${API_BASE}/voice-token`, { method: "POST" });
+  if (!res.ok) throw new Error("Couldn't reach the voice service.");
+  return res.json();
+}
+
 export async function createPracticeSession(): Promise<string> {
   const res = await fetch(`${API_BASE}/practice/sessions`, { method: "POST" });
   if (!res.ok) throw new Error(`Couldn't start the conversation (${res.status})`);

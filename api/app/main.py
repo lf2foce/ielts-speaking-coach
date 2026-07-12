@@ -1,13 +1,14 @@
-"""TOTAL Speaking Placement — one service, two jobs.
+"""TOTAL Speaking Placement — the API.
 
-**Scoring.** Each part's audio arrives as the candidate finishes it; the whole
-session is then scored against the dual-grader spec in
-`docs/TOTAL_Speaking_Marking_Guidelines_Spec_v1.md`.
+Plain HTTP, and deliberately so. The live conversations (Part 2's examiner, the
+practice partner) run browser ↔ Gemini Live over a WebSocket; this service only
+mints the short-lived token that lets the browser open that line, and receives
+the recording afterwards. No audio streams through here.
 
-**The Part 2 examiner.** One part of the test is a conversation rather than a
-recording — the candidate asks the examiner questions — so this app also answers
-the WebRTC handshake for a live Gemini Live bot (`app/realtime/`). Keeping it
-here is why there is one backend to deploy rather than two.
+That is what keeps the service deployable anywhere — no UDP, no long-lived
+connections, no single-instance requirement. The server-side WebRTC version is
+kept, unplugged, in `app/_parked_pipecat/`, along with the five things that would
+justify plugging it back in.
 
 Run with::
     uv run uvicorn app.main:app --reload --port 8000
@@ -27,8 +28,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.config import SCORING_TIMEOUT_SECONDS
-from app.realtime import routes as realtime_routes
 from app.services import coaching as coaching_service
+from app.services import voice_token as voice_token_service
 from app.services import gemini, pipeline, storage
 
 # Without this the app's own INFO lines are swallowed (the root logger defaults
@@ -46,9 +47,6 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     storage.init()
     yield
-    # Peer connections outlive the request that created them, so they have to be
-    # closed explicitly or they leak on shutdown.
-    await realtime_routes.close_connections()
 
 
 app = FastAPI(title="TOTAL Speaking Placement API", lifespan=lifespan)
@@ -59,8 +57,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-app.include_router(realtime_routes.router)
 
 
 @app.exception_handler(Exception)
@@ -91,6 +87,20 @@ def create_session(candidate: CandidateIn) -> SessionOut:
     session_id = uuid.uuid4().hex
     storage.create_session(session_id, candidate.model_dump(), mode="placement")
     return SessionOut(session_id=session_id)
+
+
+@app.post("/voice-token")
+async def voice_token() -> dict:
+    """Mint a short-lived token so the browser can open its own line to Gemini.
+
+    The audio never touches this server — which is exactly why the server stays
+    plain HTTP and can be deployed anywhere. See `app/services/voice_token.py`.
+    """
+    try:
+        return await voice_token_service.mint()
+    except Exception as exc:
+        logger.exception("Could not mint a voice token")
+        raise HTTPException(502, "The voice service is unavailable right now.") from exc
 
 
 @app.post("/practice/sessions", response_model=SessionOut)

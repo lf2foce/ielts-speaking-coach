@@ -1,95 +1,76 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { PipecatClient, RTVIEvent } from "@pipecat-ai/client-js";
-import { SmallWebRTCTransport } from "@pipecat-ai/small-webrtc-transport";
 import { PartHeader, PrimaryButton } from "@/components/total/shell";
 import { MicOrb, VuBars } from "@/components/total/mic-orb";
+import { useLiveConversation } from "@/hooks/use-live-conversation";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8000";
+const MIN_QUESTIONS = 2;
+const MAX_QUESTIONS = 3;
 
-type Phase = "connecting" | "live" | "ended" | "error";
+function examinerRole(claim: string) {
+  return `You are the examiner in a spoken English placement test, in the part where
+the roles are reversed: the CANDIDATE asks YOU the questions.
 
-/** Part 2 — "Surprise me". The only part that is a conversation.
+You have made this claim about yourself: "${claim}"
+
+Your job:
+- Answer each of their questions briefly and in character, staying consistent
+  with that claim and with anything you have already said. Invent plausible
+  detail; keep it light.
+- Do NOT interview the candidate. Do not ask them questions back beyond a short,
+  natural acknowledgement. This part exists to hear THEM form questions.
+- Do NOT comment on, correct, or praise their English. Scoring happens later,
+  separately, and a candidate who feels judged mid-test stops taking risks.
+- If they stall, encourage them to ask you anything they're curious about — but
+  do not supply the question for them. The question is the thing being assessed.
+- Once they have asked ${MIN_QUESTIONS} to ${MAX_QUESTIONS} questions and you have
+  answered, thank them warmly and tell them this part is done.
+
+Your replies are spoken aloud: no emojis, no lists, no formatting that can't be
+said out loud. Keep them to a sentence or two.`;
+}
+
+/** Part 2 — "Surprise me". The only part of the test that is a conversation.
  *
- * Everywhere else the browser records an answer and uploads it. Here the
- * candidate has to *ask the examiner* questions, so a live bot answers them
- * over WebRTC and records their side of the call server-side. Nothing is
- * uploaded from this screen; by the time it closes, `part_2` is already stored
- * against the session.
+ * Everywhere else a question is read out and the answer is recorded. Here the
+ * candidate has to *ask the examiner* questions — and something has to answer
+ * them. Canned replies can't: you cannot predict what a candidate will ask.
+ *
+ * The browser talks to Gemini directly and records the candidate's own mic while
+ * it does. That recording is uploaded as part_2 exactly like every other part, so
+ * the scoring pipeline never learns this part was different.
  */
 export function Part2Step({
-  sessionId,
   claim,
   onComplete,
 }: {
-  sessionId: string | null;
   claim: string;
-  onComplete: () => void;
+  onComplete: (recording: Blob | null) => void;
 }) {
-  const [phase, setPhase] = useState<Phase>("connecting");
-  const [error, setError] = useState<string | null>(null);
-  const [botSpeaking, setBotSpeaking] = useState(false);
-  const [userSpeaking, setUserSpeaking] = useState(false);
-  const clientRef = useRef<PipecatClient | null>(null);
+  const { status, error, botSpeaking, userSpeaking, finish } = useLiveConversation({
+    systemInstruction: examinerRole(claim),
+    opening:
+      "Open by stating your claim in your own words, then invite the candidate to ask you about it.",
+  });
 
-  useEffect(() => {
-    // A missing session is derived at render time, not set here — the examiner
-    // simply never connects.
-    if (!sessionId) return;
+  const done = async () => onComplete(await finish());
 
-    // The session and claim go in the URL, not the body: the transport builds
-    // the offer body itself and gives no hook to add fields to it.
-    const url = new URL(`${API_BASE}/part2/offer`);
-    url.searchParams.set("session_id", sessionId);
-    url.searchParams.set("claim", claim);
-
-    const client = new PipecatClient({
-      transport: new SmallWebRTCTransport({ connectionUrl: url.toString() }),
-      enableMic: true,
-      enableCam: false,
-    });
-    clientRef.current = client;
-
-    client.on(RTVIEvent.BotReady, () => setPhase("live"));
-    client.on(RTVIEvent.BotStartedSpeaking, () => setBotSpeaking(true));
-    client.on(RTVIEvent.BotStoppedSpeaking, () => setBotSpeaking(false));
-    client.on(RTVIEvent.UserStartedSpeaking, () => setUserSpeaking(true));
-    client.on(RTVIEvent.UserStoppedSpeaking, () => setUserSpeaking(false));
-    // The bot ends the call itself once the candidate has asked enough
-    // questions, so a disconnect is the normal way this part finishes.
-    client.on(RTVIEvent.Disconnected, () => setPhase("ended"));
-    client.on(RTVIEvent.Error, () => {
-      setError("The examiner dropped out. Your answers so far are saved.");
-      setPhase("error");
-    });
-
-    client.connect().catch((err: unknown) => {
-      setError(err instanceof Error ? err.message : "Couldn't reach the examiner.");
-      setPhase("error");
-    });
-
-    return () => {
-      client.disconnect().catch(() => {});
-      clientRef.current = null;
-    };
-  }, [sessionId, claim]);
-
-  const failure = sessionId
-    ? phase === "error" && error
-    : "This test isn't registered with the server, so the examiner can't join.";
-
-  if (failure) {
-    // The test carries on. Part 2 will simply be missing from the evidence,
-    // which the scoring gate catches and holds for a human — better than
-    // stranding the candidate here.
+  if (status === "error") {
     return (
       <div className="flex flex-1 flex-col">
         <PartHeader eyebrow="Part 2 · Surprise me" />
-        <div className="flex flex-1 flex-col items-center justify-center gap-4 text-center">
-          <p className="text-sm font-semibold text-red-600">{failure}</p>
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
+          <p className="text-sm font-semibold text-red-600">
+            {error ?? "The examiner couldn't join."}
+          </p>
+          <p className="text-xs text-total-gray">
+            The test carries on. A teacher will look at this part.
+          </p>
         </div>
-        <PrimaryButton onClick={onComplete}>Continue →</PrimaryButton>
+        {/* Never a dead end: a missing Part 2 shows up as missing audio at
+            scoring time, which holds the result for a human — far better than
+            stranding the candidate here. */}
+        <PrimaryButton onClick={done}>Continue →</PrimaryButton>
       </div>
     );
   }
@@ -104,22 +85,23 @@ export function Part2Step({
 
       <p className="mt-4 text-sm font-semibold text-total-navy">Your turn to ask.</p>
       <p className="text-sm text-total-gray">
-        Ask the examiner 2&ndash;3 follow-up questions about this. They&apos;ll answer you.
+        Ask the examiner {MIN_QUESTIONS}&ndash;{MAX_QUESTIONS} follow-up questions about this.
+        They&apos;ll answer you.
       </p>
 
       <div className="flex flex-1 flex-col items-center justify-center gap-2">
         <MicOrb recording={userSpeaking} />
         <VuBars active={botSpeaking || userSpeaking} />
         <p className="text-xs font-medium text-total-navy">
-          {phase === "connecting" && "Connecting to the examiner…"}
-          {phase === "live" && botSpeaking && "The examiner is speaking…"}
-          {phase === "live" && !botSpeaking && "Go ahead — ask your question."}
-          {phase === "ended" && "That's Part 2 done."}
+          {status === "connecting" && "Connecting to the examiner…"}
+          {status === "live" && botSpeaking && "The examiner is speaking…"}
+          {status === "live" && !botSpeaking && "Go ahead — ask your question."}
+          {status === "ended" && "That's Part 2 done."}
         </p>
       </div>
 
-      <PrimaryButton onClick={onComplete} disabled={phase === "connecting"}>
-        {phase === "ended" ? "Continue →" : "I've asked my questions →"}
+      <PrimaryButton onClick={done} disabled={status === "connecting"}>
+        {status === "ended" ? "Continue →" : "I've asked my questions →"}
       </PrimaryButton>
     </div>
   );

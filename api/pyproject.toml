@@ -11,12 +11,15 @@ dependencies = [
     "google-genai>=1.0",
     "numpy>=2.0",
     "python-dotenv>=1.0",
-    # Part 2 only: a live examiner the candidate can ask questions of. It is the
-    # one part of the test that needs a conversation rather than a recording,
-    # and it is why this service carries a WebRTC stack (aiortc) and an ONNX
-    # runtime (Silero VAD) it otherwise wouldn't.
-    "pipecat-ai[google,silero,webrtc]>=1.5.0",
 ]
+
+[project.optional-dependencies]
+# The server-side WebRTC implementation of the live conversations, kept but
+# unplugged — see app/_parked_pipecat/README.md for why, and for the five things
+# that would justify plugging it back in. Installing it pulls a WebRTC stack
+# (aiortc) and an ONNX runtime (Silero VAD) and takes the service from ~63 MB to
+# ~650 MB, which is exactly why it is not a default.
+webrtc = ["pipecat-ai[google,silero,webrtc]>=1.5.0"]
 
 [tool.ruff]
 line-length = 100

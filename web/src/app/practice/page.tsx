@@ -5,13 +5,19 @@ import Link from "next/link";
 import { Logo, PrimaryButton, Shell } from "@/components/total/shell";
 import { PracticeChat } from "@/components/practice/practice-chat";
 import { PracticeReviewView } from "@/components/practice/practice-review";
-import { createPracticeSession, reviewPractice, type PracticeReview } from "@/lib/api";
+import {
+  createPracticeSession,
+  reviewPractice,
+  uploadPart,
+  type PracticeReview,
+} from "@/lib/api";
 
 type Step = "intro" | "chatting" | "reviewing" | "review";
 
 export default function PracticePage() {
   const [step, setStep] = useState<Step>("intro");
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [recording, setRecording] = useState<Blob | null>(null);
   const [review, setReview] = useState<PracticeReview | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -26,18 +32,23 @@ export default function PracticePage() {
     }
   };
 
-  const finish = () => {
+  const finish = (blob: Blob | null) => {
+    setRecording(blob);
     setStep("reviewing");
   };
 
-  // Kicked off by the step change rather than from the chat's stop handler: the
-  // server flushes the recording as the call tears down, so the review has to
-  // wait for the disconnect to land, not race it.
+  // Upload, then review. The recording is made in the browser (Gemini only
+  // listened; it kept nothing), so it has to land on the server before there is
+  // anything to review.
   useEffect(() => {
     if (step !== "reviewing" || !sessionId) return;
     let cancelled = false;
 
-    reviewPractice(sessionId)
+    (async () => {
+      if (!recording) throw new Error("Nothing was recorded in that conversation.");
+      await uploadPart(sessionId, "conversation", "Free practice conversation", [recording]);
+      return reviewPractice(sessionId);
+    })()
       .then((r) => {
         if (cancelled) return;
         setReview(r);
@@ -52,10 +63,11 @@ export default function PracticePage() {
     return () => {
       cancelled = true;
     };
-  }, [step, sessionId]);
+  }, [step, sessionId, recording]);
 
   const reset = () => {
     setSessionId(null);
+    setRecording(null);
     setReview(null);
     setError(null);
     setStep("intro");
@@ -100,7 +112,7 @@ export default function PracticePage() {
   return (
     <Shell>
       {step === "chatting" && sessionId && (
-        <PracticeChat sessionId={sessionId} onFinish={finish} onCancel={reset} />
+        <PracticeChat onFinish={finish} onCancel={() => reset()} />
       )}
 
       {step === "reviewing" && (
