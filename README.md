@@ -1,89 +1,105 @@
 # TOTAL Speaking Placement
 
-A voice placement test: the candidate speaks through five short parts, the
-recordings are scored against two rubrics independently, and anything the two
-graders disagree about goes to a human instead of being released.
+Two ways to speak English into a microphone and get something useful back.
+
+**The placement test.** Five short parts, then the recordings are scored twice —
+independently, against two rubrics — with anything the graders disagree about held
+for a human rather than released. It decides which class a student joins, so it is
+built as a fairness instrument: measurements in code, judgement by two graders who
+must cite them, and a gate that would rather hold a result than get one wrong.
+
+**Practice.** Just talk to someone for a few minutes about whatever you like.
+Nothing is scored and nothing is decided. Afterwards you get specific feedback:
+the words that didn't land, the grammar to fix, what to work on next.
 
 ```
-web/    Next.js — the test itself (records each part, shows the result)
-api/    FastAPI — evidence pack, dual-grader scoring, hold queue      ← must be running
-bot/    Pipecat + Gemini Live — a conversational examiner. NOT wired into the
-        test right now; kept for Part 2 (see "Known gaps").
-docs/   The marking spec and the wireframes the flow is built from
+web/    Next.js — the test, and the practice conversation
+api/    FastAPI — scoring, the live examiner, and the practice coach   ← must be running
+docs/   The marking spec, the architecture, and how to deploy it
 ```
+
+One backend. The live conversation parts and the scoring pipeline are the same
+service — see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Running it
 
-Two services, two terminals. **Both must be up** — without the API the test
-still records, but it can't be scored.
+Two terminals. **Both must be up** — without the API the test still records, but
+nothing can be scored and no conversation can happen.
 
 ```bash
-# Terminal 1 — scoring service (leave it running)
+# Terminal 1 — the API (leave it running)
 cd api
 uv sync                 # first time only
 cp .env.example .env    # first time only, then paste your Google API key in
 uv run uvicorn app.main:app --port 8000
 
-# Terminal 2 — the test
+# Terminal 2 — the web app
 cd web
 pnpm install            # first time only
 pnpm dev                # → http://localhost:3000
 ```
 
-Open <http://localhost:3000> and allow microphone access.
+Open <http://localhost:3000> and allow microphone access. The welcome screen has
+both doors: take the test, or go straight to `/practice`.
 
-Requires `ffmpeg` on PATH (`brew install ffmpeg`) — the browser records
-webm/opus, which neither Gemini nor the feature extractor can read directly.
+Requires `ffmpeg` on `PATH` (`brew install ffmpeg`) — browsers record webm/opus,
+which neither Gemini nor the feature extractor can read.
 
 ### Useful endpoints
 
 - <http://localhost:8000/docs> — API explorer
-- <http://localhost:8000/review-queue> — sessions held for a human
-- `GET /sessions/{id}/result` — the full result, including the evidence pack
-  each grader saw and the evidence it cited
+- <http://localhost:8000/review-queue> — placement results held for a human
+- `GET /sessions/{id}/result` — the full result: the evidence pack each grader
+  saw, and the evidence it cited for every score. Worth reading at least once —
+  it's where you can tell whether a grader is reasoning or bluffing.
 
 Recordings and results are written to `api/storage/` (SQLite + WAV files).
 
-## What actually happens when a candidate finishes
+## What happens when a candidate finishes the test
 
-1. Each part's audio uploads as soon as that part ends, so a connection drop
-   late in the test doesn't cost the earlier parts.
-2. **Evidence pack** — the audio is measured in code (pause inventory, speech
-   vs articulation rate, type-token ratio, filler ratio, SNR, clipping) and
-   transcribed by Gemini. The measurements are deterministic on purpose: the
-   graders may interpret them but may never contradict them.
+1. Each part uploads as soon as it ends, so a connection drop late in the test
+   doesn't cost the earlier parts.
+2. **Evidence pack** — the audio is measured in code (pauses, speech vs
+   articulation rate, type-token ratio, filler ratio, SNR, clipping) and
+   transcribed. The measurements are deterministic on purpose: the graders may
+   interpret them, never contradict them.
 3. **Two graders run independently** on the same evidence — Pathways (/25) and
-   IELTS (0–9 across four criteria) — at temperature 0, each required to cite at
-   least two named indicators with evidence for every score it gives.
-4. **The gate** — if the two land in incompatible zones, if either reports low
-   confidence, if a part is missing or too quiet, the result is **held** for a
-   human rather than released.
-5. **Feedback** is generated last, from the held/released scores, and cannot
-   change them.
+   IELTS (0–9 across four criteria) — each required to cite at least two named
+   indicators with evidence for every score it awards.
+4. **The gate** holds the result if the two graders disagree, if either reports
+   low confidence, or if a part is missing or unusable.
+5. **Feedback** is generated last and cannot change the scores.
 
 ## Known gaps — read before trusting a score
 
-**The rubrics are placeholders.** `api/app/rubrics/` contains stand-in text, not
-the official Pathways rubric or IELTS band descriptors. The pipeline runs, but
-**the numbers it produces are not valid for placement** until the real text is
-dropped in. See `api/app/rubrics/README.md`.
+**The rubrics are placeholders.** `api/app/rubrics/` holds stand-in text, not the
+official Pathways rubric or IELTS band descriptors. The pipeline runs, but **its
+numbers are not valid for placement** until the real text is dropped in. See
+`api/app/rubrics/README.md`.
 
 **There is no acoustic pronunciation engine.** The pronunciation band comes from
-Gemini listening by ear — no phoneme or prosody measurement. Every result is
-therefore held for human confirmation. Wiring Azure Pronunciation Assessment or
-Speechace is what makes automatic release possible.
+Gemini listening by ear — no phoneme or prosody measurement — so every result is
+held for human confirmation. Wiring Azure Pronunciation Assessment or Speechace is
+what makes automatic release possible.
 
-**Pauses have no position class.** The fairness rule in the spec (§3) turns on
-*where* a pause fell — planning an idea is not penalised, hunting for a word is.
-That needs word-level timings, which Gemini transcription doesn't give. Pause
-counts and durations are measured; the classification is left unset, and the
-graders are explicitly forbidden from deducting for hesitation without it.
-Adding a word-timestamped STT (Deepgram, Google STT) fills this in.
-
-**Part 2 has nobody on the other side.** The candidate is asked to *ask* the
-examiner questions — and nothing answers them. This is the one part that needs a
-real conversational AI, which is what `bot/` is for; it just isn't connected yet.
+**Pauses have no position class.** The spec's fairness rule (§3) turns on *where*
+a pause fell: planning an idea is not penalised, hunting for a word is. That needs
+word-level timings, which Gemini transcription doesn't give. Counts and durations
+are measured; the classification is left unset, and the graders are explicitly
+forbidden from deducting for hesitation without it.
 
 **Audio is never deleted.** Spec §8 wants raw audio purged on a retention policy
-(default 90 days). `storage.purge_expired_audio()` deliberately raises
-`NotImplementedError` so this can't be forgotten.
+(default 90 days). `storage.purge_expired_audio()` raises `NotImplementedError` so
+this can't be quietly forgotten.
+
+**Browser TTS reads the questions.** Voices differ per machine, so two candidates
+hear the same question differently. Pre-render the question audio before this is
+used for real placement.
+
+## Deploying
+
+Don't pick a platform before reading [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+The live conversation is real WebRTC, which means the API **cannot be serverless**,
+wants **one instance** (or sticky routing), and needs **inbound UDP** — which rules
+out Vercel Functions, Lambda, Render and Railway for the API. The web app is happy
+on Vercel; the API wants a plain VM.

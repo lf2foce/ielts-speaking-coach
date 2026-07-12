@@ -49,6 +49,10 @@ export default function Home() {
   const [pickedTopic, setPickedTopic] = useState<CardTopic | null>(null);
   const [result, setResult] = useState<ScoreResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // State as well as a ref: Part 2 renders against it (the examiner bot can't
+  // join a session it hasn't been told about), while the upload path reads the
+  // ref from inside callbacks that would otherwise close over a stale value.
+  const [sessionId, setSessionId] = useState<string | null>(null);
 
   const sessionIdRef = useRef<string | null>(null);
   const clipsRef = useRef<RecordedClip[]>([]);
@@ -98,6 +102,7 @@ export default function Home() {
     sessionReadyRef.current = createSession(info).then(
       (id) => {
         sessionIdRef.current = id;
+        setSessionId(id);
         return id;
       },
       (err) => {
@@ -116,14 +121,14 @@ export default function Home() {
     // otherwise the last answer is missing from the evidence pack.
     await Promise.allSettled(uploadsRef.current);
 
-    const sessionId = sessionIdRef.current;
-    if (!sessionId) {
+    const scoredSessionId = sessionIdRef.current;
+    if (!scoredSessionId) {
       setError("The test wasn't registered with the scoring service, so it can't be scored.");
       setStep("result");
       return;
     }
     try {
-      setResult(await scoreSession(sessionId));
+      setResult(await scoreSession(scoredSessionId));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -136,6 +141,7 @@ export default function Home() {
     uploadsRef.current = [];
     sessionIdRef.current = null;
     sessionReadyRef.current = null;
+    setSessionId(null);
     setResult(null);
     setError(null);
     setContent(null);
@@ -180,12 +186,13 @@ export default function Home() {
       )}
 
       {step === "part2" && (
+        // The only part with no upload: the examiner bot records the
+        // candidate's side of the call server-side and stores it as part_2
+        // itself, so by the time this screen closes the evidence is already in.
         <Part2Step
-          prompt={content.surpriseMePrompt}
-          onComplete={(clip) => {
-            sendPart("part_2", `Surprise me — candidate asks: ${content.surpriseMePrompt}`, [clip]);
-            setStep("part3-pick");
-          }}
+          sessionId={sessionId}
+          claim={content.surpriseMePrompt}
+          onComplete={() => setStep("part3-pick")}
         />
       )}
 

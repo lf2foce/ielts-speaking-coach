@@ -1,7 +1,7 @@
 [project]
 name = "total-speaking-api"
 version = "0.1.0"
-description = "TOTAL Speaking Placement — evidence pack + dual-grader scoring service"
+description = "TOTAL Speaking Placement — Part 2 examiner, evidence pack, dual-grader scoring"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
@@ -11,6 +11,11 @@ dependencies = [
     "google-genai>=1.0",
     "numpy>=2.0",
     "python-dotenv>=1.0",
+    # Part 2 only: a live examiner the candidate can ask questions of. It is the
+    # one part of the test that needs a conversation rather than a recording,
+    # and it is why this service carries a WebRTC stack (aiortc) and an ONNX
+    # runtime (Silero VAD) it otherwise wouldn't.
+    "pipecat-ai[google,silero,webrtc]>=1.5.0",
 ]
 
 [tool.ruff]

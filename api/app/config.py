@@ -31,6 +31,12 @@ GRADER_TEMPERATURE = 0.0
 GEMINI_TIMEOUT_MS = int(os.getenv("GEMINI_TIMEOUT_MS", "120000"))
 SCORING_TIMEOUT_SECONDS = float(os.getenv("SCORING_TIMEOUT_SECONDS", "300"))
 
+# The Part 2 live examiner (speech-to-speech). A different model family from the
+# graders: this one has to hold a conversation in real time, not reason over an
+# evidence pack.
+LIVE_MODEL = os.getenv("LIVE_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
+LIVE_VOICE = os.getenv("LIVE_VOICE", "Kore")
+
 # Version stamps (spec §8 traceability).
 RUBRIC_VERSION = "placeholder-0.1"  # bump when real rubric texts land
 MAPPING_TABLE_VERSION = "natgeo-correlation-1.0"

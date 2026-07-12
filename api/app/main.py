@@ -1,8 +1,13 @@
-"""TOTAL Speaking Placement — scoring service.
+"""TOTAL Speaking Placement — one service, two jobs.
 
-Collects each part's audio as the candidate finishes it, then scores the whole
-session against the dual-grader spec in
+**Scoring.** Each part's audio arrives as the candidate finishes it; the whole
+session is then scored against the dual-grader spec in
 `docs/TOTAL_Speaking_Marking_Guidelines_Spec_v1.md`.
+
+**The Part 2 examiner.** One part of the test is a conversation rather than a
+recording — the candidate asks the examiner questions — so this app also answers
+the WebRTC handshake for a live Gemini Live bot (`app/realtime/`). Keeping it
+here is why there is one backend to deploy rather than two.
 
 Run with::
     uv run uvicorn app.main:app --reload --port 8000
@@ -10,19 +15,43 @@ Run with::
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from app.services import pipeline, storage
+from app.config import SCORING_TIMEOUT_SECONDS
+from app.realtime import routes as realtime_routes
+from app.services import coaching as coaching_service
+from app.services import gemini, pipeline, storage
+
+# Without this the app's own INFO lines are swallowed (the root logger defaults
+# to WARNING), leaving only pipecat's loguru output — so a bot that silently
+# fails to store its recording looks like a bot that did nothing at all.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+)
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="TOTAL Speaking Placement API")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    storage.init()
+    yield
+    # Peer connections outlive the request that created them, so they have to be
+    # closed explicitly or they leak on shutdown.
+    await realtime_routes.close_connections()
+
+
+app = FastAPI(title="TOTAL Speaking Placement API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -30,6 +59,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(realtime_routes.router)
 
 
 @app.exception_handler(Exception)
@@ -42,11 +73,6 @@ async def unhandled_error(request: Request, exc: Exception) -> JSONResponse:
     """
     logger.exception("Unhandled error on %s %s", request.method, request.url.path)
     return JSONResponse({"detail": f"{type(exc).__name__}: {exc}"}, status_code=500)
-
-
-@app.on_event("startup")
-def startup() -> None:
-    storage.init()
 
 
 class CandidateIn(BaseModel):
@@ -63,8 +89,79 @@ class SessionOut(BaseModel):
 @app.post("/sessions", response_model=SessionOut)
 def create_session(candidate: CandidateIn) -> SessionOut:
     session_id = uuid.uuid4().hex
-    storage.create_session(session_id, candidate.model_dump())
+    storage.create_session(session_id, candidate.model_dump(), mode="placement")
     return SessionOut(session_id=session_id)
+
+
+@app.post("/practice/sessions", response_model=SessionOut)
+def create_practice_session() -> SessionOut:
+    """Start a practice conversation.
+
+    No candidate details: practice places nobody, so there is no reason to hold a
+    name and email against the recording.
+    """
+    session_id = uuid.uuid4().hex
+    storage.create_session(session_id, {}, mode="practice")
+    return SessionOut(session_id=session_id)
+
+
+# The browser asks for the review the moment it hangs up, but the recording is
+# flushed on the server *as* the call tears down — so for a beat there is nothing
+# to review yet. Wait for it rather than telling the learner their conversation
+# vanished.
+RECORDING_WAIT_SECONDS = 15
+RECORDING_POLL_SECONDS = 0.5
+
+
+async def _await_recording(session_id: str, part_id: str) -> dict | None:
+    deadline = asyncio.get_running_loop().time() + RECORDING_WAIT_SECONDS
+    while True:
+        part = next(
+            (p for p in storage.list_parts(session_id) if p["part_id"] == part_id), None
+        )
+        if part is not None:
+            return part
+        if asyncio.get_running_loop().time() >= deadline:
+            return None
+        await asyncio.sleep(RECORDING_POLL_SECONDS)
+
+
+@app.post("/practice/{session_id}/review")
+async def review_practice(session_id: str) -> dict:
+    """Review a finished practice conversation: transcribe it, measure it, coach.
+
+    Deliberately not a score. See `app/services/coaching.py`.
+    """
+    if not storage.session_exists(session_id):
+        raise HTTPException(404, "Unknown session")
+
+    conversation = await _await_recording(session_id, "conversation")
+    if conversation is None:
+        raise HTTPException(400, "Nothing was recorded in this conversation")
+
+    audio_path = Path(conversation["audio_path"])
+    try:
+        async with asyncio.timeout(SCORING_TIMEOUT_SECONDS):
+            transcript = await gemini.transcribe(audio_path)
+            features, coaching = await coaching_service.review(audio_path, transcript)
+    except TimeoutError as exc:
+        raise HTTPException(504, "The review took too long. Your recording is saved.") from exc
+    except Exception as exc:
+        logger.exception("Practice review failed for session %s", session_id)
+        raise HTTPException(502, "We couldn't review this conversation.") from exc
+
+    storage.save_review(
+        session_id, transcript=transcript, features=features, coaching=coaching
+    )
+    return {"transcript": transcript, "features": features, "coaching": coaching}
+
+
+@app.get("/practice/{session_id}/review")
+def get_practice_review(session_id: str) -> dict:
+    review = storage.get_review(session_id)
+    if review is None:
+        raise HTTPException(404, "No review for this session yet")
+    return review
 
 
 @app.post("/sessions/{session_id}/parts/{part_id}")

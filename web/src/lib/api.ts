@@ -36,6 +36,58 @@ export interface ScoreResult {
   grader_model: string;
 }
 
+export interface PracticeReview {
+  transcript: string;
+  features: {
+    speaking_time_s: number;
+    total_time_s: number;
+    word_count: number;
+    speech_rate_wpm: number;
+    pause_count: number;
+    filler_count: number;
+  };
+  coaching: {
+    summary: string;
+    strengths: string[];
+    pronunciation: { word: string; heard_as: string; tip: string }[];
+    word_choice: { said: string; better: string; why: string }[];
+    grammar: { said: string; correction: string; pattern: string }[];
+    fluency_note: string;
+    work_on_next: string[];
+  };
+}
+
+export async function createPracticeSession(): Promise<string> {
+  const res = await fetch(`${API_BASE}/practice/sessions`, { method: "POST" });
+  if (!res.ok) throw new Error(`Couldn't start the conversation (${res.status})`);
+  return (await res.json()).session_id as string;
+}
+
+/** Reviewing means transcribing the whole conversation, measuring it and
+ * listening to it again — tens of seconds — but never unbounded. */
+const REVIEW_TIMEOUT_MS = 5 * 60 * 1000;
+
+export async function reviewPractice(sessionId: string): Promise<PracticeReview> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}/practice/${sessionId}/review`, {
+      method: "POST",
+      signal: AbortSignal.timeout(REVIEW_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "TimeoutError") {
+      throw new Error("The review is taking longer than expected. Your recording is saved.");
+    }
+    throw new Error("We couldn't reach the review service.");
+  }
+
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.detail ?? `The review failed (${res.status}).`);
+  }
+  return res.json();
+}
+
 export async function createSession(candidate: CandidateInfo): Promise<string> {
   const res = await fetch(`${API_BASE}/sessions`, {
     method: "POST",

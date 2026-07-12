@@ -34,7 +34,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     created_at TEXT NOT NULL,
     candidate_json TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'collecting'
+    status TEXT NOT NULL DEFAULT 'collecting',
+    -- 'placement' is the five-part test that decides a class; 'practice' is a
+    -- free conversation that decides nothing. They are stored together but must
+    -- never be confused: a practice session is coached, never banded.
+    mode TEXT NOT NULL DEFAULT 'placement'
 );
 
 CREATE TABLE IF NOT EXISTS parts (
@@ -44,6 +48,18 @@ CREATE TABLE IF NOT EXISTS parts (
     audio_path TEXT NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY (session_id, part_id)
+);
+
+-- Coaching feedback from a practice conversation. Deliberately a separate table
+-- from `results`: that one holds scores that place a student, this one holds
+-- advice that places nobody. Keeping them apart means a practice session can
+-- never be mistaken for a placement.
+CREATE TABLE IF NOT EXISTS reviews (
+    session_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    transcript TEXT NOT NULL,
+    features_json TEXT NOT NULL,
+    coaching_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS results (
@@ -69,6 +85,21 @@ def init() -> None:
     AUDIO_DIR.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.executescript(SCHEMA)
+        _migrate(conn)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Bring an existing database up to the current schema.
+
+    `CREATE TABLE IF NOT EXISTS` does nothing to a table that already exists, so
+    a column added later never lands on a database created before it. Sessions
+    written before `mode` existed were all placement tests, which is what the
+    default records.
+    """
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+    if "mode" not in columns:
+        conn.execute("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'placement'")
+        logger.info("Migrated sessions table: added `mode`")
 
 
 @contextmanager
@@ -86,12 +117,44 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def create_session(session_id: str, candidate: dict) -> None:
+def create_session(session_id: str, candidate: dict, mode: str = "placement") -> None:
     with connect() as conn:
         conn.execute(
-            "INSERT INTO sessions (id, created_at, candidate_json, status) VALUES (?, ?, ?, ?)",
-            (session_id, _now(), json.dumps(candidate), "collecting"),
+            """INSERT INTO sessions (id, created_at, candidate_json, status, mode)
+               VALUES (?, ?, ?, ?, ?)""",
+            (session_id, _now(), json.dumps(candidate), "collecting", mode),
         )
+
+
+def save_review(
+    session_id: str, *, transcript: str, features: dict, coaching: dict
+) -> None:
+    """Store the coaching feedback from a practice conversation."""
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO reviews (session_id, created_at, transcript, features_json, coaching_json)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(session_id) DO UPDATE SET
+                 created_at = excluded.created_at,
+                 transcript = excluded.transcript,
+                 features_json = excluded.features_json,
+                 coaching_json = excluded.coaching_json""",
+            (session_id, _now(), transcript, json.dumps(features), json.dumps(coaching)),
+        )
+        conn.execute("UPDATE sessions SET status = ? WHERE id = ?", ("reviewed", session_id))
+
+
+def get_review(session_id: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM reviews WHERE session_id = ?", (session_id,)
+        ).fetchone()
+    if row is None:
+        return None
+    review = dict(row)
+    review["features"] = json.loads(review.pop("features_json"))
+    review["coaching"] = json.loads(review.pop("coaching_json"))
+    return review
 
 
 def session_exists(session_id: str) -> bool:
@@ -165,13 +228,31 @@ def _merge_to_wav(chunks: list[bytes], target: Path) -> None:
         wf.writeframes(pcm)
 
 
-def save_part_audio(session_id: str, part_id: str, prompt: str, chunks: list[bytes]) -> Path:
+def save_part_pcm(
+    session_id: str, part_id: str, prompt: str, pcm: bytes, sample_rate: int
+) -> Path:
+    """Store a part that arrives as raw PCM rather than as browser clips.
+
+    Part 2 is captured server-side by the live examiner's pipeline, which hands
+    over decoded samples — there is no webm to transcode. The result is written
+    to the same place, in the same shape, as every uploaded part, so nothing
+    downstream needs to know which path it came from.
+    """
     session_dir = AUDIO_DIR / session_id
     session_dir.mkdir(parents=True, exist_ok=True)
     path = session_dir / f"{part_id}.wav"
 
-    _merge_to_wav(chunks, path)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm)
 
+    _record_part(session_id, part_id, prompt, path)
+    return path
+
+
+def _record_part(session_id: str, part_id: str, prompt: str, path: Path) -> None:
     with connect() as conn:
         conn.execute(
             """INSERT INTO parts (session_id, part_id, prompt, audio_path, created_at)
@@ -182,6 +263,17 @@ def save_part_audio(session_id: str, part_id: str, prompt: str, chunks: list[byt
                  created_at = excluded.created_at""",
             (session_id, part_id, prompt, str(path), _now()),
         )
+
+
+def save_part_audio(session_id: str, part_id: str, prompt: str, chunks: list[bytes]) -> Path:
+    """Store a part uploaded by the browser as one or more webm clips."""
+    session_dir = AUDIO_DIR / session_id
+    session_dir.mkdir(parents=True, exist_ok=True)
+    path = session_dir / f"{part_id}.wav"
+
+    _merge_to_wav(chunks, path)
+
+    _record_part(session_id, part_id, prompt, path)
     return path
 
 

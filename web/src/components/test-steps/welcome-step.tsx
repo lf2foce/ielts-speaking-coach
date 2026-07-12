@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import { Logo, PrimaryButton } from "@/components/total/shell";
 
 export interface CandidateInfo {
@@ -83,10 +84,19 @@ export function WelcomeStep({ onBegin }: { onBegin: (info: CandidateInfo) => voi
         <Toggle options={["Senior English", "SIMPLE IELTS"]} value={program} onChange={setProgram} />
         <Toggle options={["At center", "At home"]} value={location} onChange={setLocation} />
 
-        <div className="mt-auto pt-4">
+        <div className="mt-auto flex flex-col gap-2 pt-4">
           <PrimaryButton type="submit" disabled={!canBegin}>
             Begin →
           </PrimaryButton>
+          {/* The other door. Practice needs no name, no email and no form — it
+              places nobody — so it bypasses all of this rather than sitting
+              behind it. */}
+          <Link
+            href="/practice"
+            className="rounded-xl border border-total-navy/20 px-4 py-3 text-center text-sm font-semibold text-total-navy transition hover:bg-total-navy/5"
+          >
+            Just practise talking — not scored
+          </Link>
         </div>
       </form>
     </div>

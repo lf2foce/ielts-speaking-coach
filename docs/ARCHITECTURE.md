@@ -5,6 +5,7 @@ and what you need to know before changing it.
 
 Companion documents:
 - [`TOTAL_Speaking_Marking_Guidelines_Spec_v1.md`](./TOTAL_Speaking_Marking_Guidelines_Spec_v1.md) — the marking spec. It is the authority; this document explains how the code implements it.
+- [`DEPLOYMENT.md`](./DEPLOYMENT.md) — the platform constraints. Read before choosing a host.
 - [`../README.md`](../README.md) — how to run it, and the known gaps.
 
 ---
@@ -37,36 +38,90 @@ be the thing that measures.**
 
 ---
 
-## 2. The three services
+## 2. Two services, and why not three
 
 ```
-┌──────────────┐   audio per part    ┌────────────────────────────┐
-│   web/       │ ──────────────────► │   api/                     │
-│   Next.js 16 │                     │   FastAPI                  │
-│              │ ◄────────────────── │                            │
-│  the test    │   score + evidence  │  measure → grade → gate    │
-└──────────────┘                     └────────────┬───────────────┘
-                                                  │
-                                       ┌──────────▼──────────┐
-                                       │  Gemini             │
-                                       │  transcribe · grade │
-                                       └─────────────────────┘
-
-┌──────────────┐
-│   bot/       │   Pipecat + Gemini Live. A conversational examiner.
-│              │   NOT wired into the test. See §8.
-└──────────────┘
+┌──────────────┐   audio per part (HTTP)   ┌──────────────────────────────┐
+│   web/       │ ────────────────────────► │   api/  (FastAPI)            │
+│   Next.js 16 │ ◄──────────────────────── │                              │
+│              │   score · coaching        │  ┌────────────────────────┐  │
+│  the test    │                           │  │ measure → grade → gate │  │
+│  + practice  │   live audio (WebRTC)     │  └────────────────────────┘  │
+│              │ ◄════════════════════════►│  ┌────────────────────────┐  │
+└──────────────┘                           │  │ realtime/ — pipecat    │  │
+                                           │  │ Part 2 · practice      │  │
+                                           │  └────────────────────────┘  │
+                                           └──────────────┬───────────────┘
+                                                          │
+                                             ┌────────────▼────────────┐
+                                             │  Gemini                 │
+                                             │  transcribe · grade     │
+                                             │  Live (speech-to-speech)│
+                                             └─────────────────────────┘
 ```
 
-**`web/`** owns the candidate's experience: reading each question aloud,
-recording the answer, keeping time, and uploading. It holds no scoring logic at
-all — it doesn't know what a band is.
+**`web/`** owns what the person experiences: reading questions aloud, recording,
+keeping time, and the live conversation UI. It holds no scoring logic at all — it
+doesn't know what a band is.
 
-**`api/`** owns everything that touches a score. It is deliberately the only
-place a number is produced, so there is exactly one thing to audit.
+**`api/`** owns everything else: every number that reaches a student, and every
+live conversation. It is deliberately the only place a score is produced, so there
+is exactly one thing to audit.
 
-**`bot/`** is currently orphaned — nothing calls it. It exists because Part 2
-needs it (§8).
+### Why the conversation lives in the same service
+
+Pipecat and FastAPI are not alternatives — pipecat *runs on* a FastAPI server.
+The real question was never "which framework", it was "how many things do we
+deploy". The scoring API and the conversation bot were briefly separate services;
+they are now one, because two backends is a real, permanent operational cost paid
+every day, in exchange for a scaling flexibility this project doesn't need.
+
+The cost of merging is honest and visible: the service carries a WebRTC stack
+(`aiortc`) and an ONNX runtime (Silero VAD) it would otherwise never touch, and
+the image goes from 63 MB to ~650 MB. For one server, that is a fine trade.
+
+It also imposes real constraints on where this can run — the API cannot be
+serverless, wants one instance, and needs inbound UDP. See
+[`DEPLOYMENT.md`](./DEPLOYMENT.md) before choosing a host.
+
+---
+
+## 2b. Two modes that must never be confused
+
+The app does two things with a microphone, and the whole design depends on
+keeping them apart.
+
+| | **Placement** | **Practice** |
+|---|---|---|
+| Decides | which class a student joins | nothing |
+| Structure | five fixed parts | free conversation |
+| Feedback during | **never** — a candidate who feels judged stops taking risks | never either, for the same reason |
+| Output | a score, from two graders + a gate | coaching, from one review |
+| Band awarded | yes | **no — deliberately** |
+| Identity stored | name, email (results go to the centre) | **none** |
+| Held for a human | yes, on any doubt | no — there are no stakes |
+| Stored in | `results` table | `reviews` table |
+
+They are separate tables on purpose. A practice conversation must never be
+mistakable for a placement.
+
+### Why practice awards no band
+
+This looks like a missing feature. It isn't.
+
+The five parts of the test are not arbitrary — each one *elicits* language the
+rubric needs to see. Part 3 forces comparatives ("summer versus winter"), Part 4
+forces conditionals and modals ("would you study abroad?"), Part 5 forces future
+forms and complex sentences ("a goal for the next five years").
+
+A learner who chats about food and the weather never gets the *chance* to produce
+a conditional. Band them on that and you conclude they can't form one — when the
+conversation simply never asked. The band would read low for a reason that has
+nothing to do with their English, and they would believe it.
+
+So practice coaches on what actually happened — the words they got wrong, the
+sounds a listener struggled with, how much of the talking they did — and awards
+no number at all. **A number with no evidence under it is worse than no number.**
 
 ---
 
@@ -80,7 +135,7 @@ From the "2a" wireframe. The structure is **not** classic IELTS Speaking — don
 | Welcome | `welcome-step.tsx` | — | name, email, program, location |
 | Warm-up | `sequential-qa.tsx` | **no** | 2 fixed questions; doubles as the mic check |
 | Part 1 · Icebreakers | `sequential-qa.tsx` | 0–3 | one set of 4, rotated per sitting |
-| Part 2 · Surprise me | `part2-step.tsx` | 0–3 | **role reversal** — the candidate *asks* 2–3 questions |
+| Part 2 · Surprise me | `part2-step.tsx` | 0–3 | **role reversal** — the candidate *asks* 2–3 questions of a **live AI examiner** over WebRTC. The only part that is a conversation, and the only one recorded server-side. |
 | Part 3 · Pick a card | `part3-pick-step.tsx` → `timed-speak-step.tsx` | 0–3 | pick 1 of 4 topic pairs; 1 min prep, 1 min talk |
 | Part 4 · Discussion | `sequential-qa.tsx` | 0–3 | fixed topic, 2 of 3 questions |
 | Part 5 · Lucky draw | `part5-draw-step.tsx` → `timed-speak-step.tsx` | 0–3 | random card from a deck of 8; up to 2 min |
@@ -232,22 +287,35 @@ systematically punishes the candidates who spoke most.
 ### SQLite — `api/storage/sessions.db`
 
 ```sql
-sessions(id PK, created_at, candidate_json, status)
-    status: 'collecting' | 'held' | 'released'
+sessions(id PK, created_at, candidate_json, status, mode)
+    mode:   'placement' | 'practice'      -- the two must never be confused
+    status: 'collecting' | 'held' | 'released' | 'reviewed'
+    candidate_json: empty {} for practice — it places nobody, so it holds no name
 
 parts(session_id, part_id, prompt, audio_path, created_at)
     PRIMARY KEY (session_id, part_id)     -- re-upload overwrites
-    part_id: 'part_1'..'part_5'           -- warm-up is never stored
+    part_id: 'part_1'..'part_5'           -- placement; warm-up is never stored
+             'conversation'               -- practice
 
+-- Placement: scores that place a student.
 results(session_id PK, created_at,
         evidence_hash,                     -- sha256 of the evidence pack
         rubric_version, mapping_table_version,
         grader_model, prompt_version,      -- ← traceability, spec §8
         evidence_json, pathways_json, ielts_json, feedback_json,
         held, hold_reasons_json)
+
+-- Practice: advice that places nobody. A separate table on purpose.
+reviews(session_id PK, created_at, transcript, features_json, coaching_json)
 ```
 
-Audio: `api/storage/audio/{session_id}/part_N.wav`.
+Audio: `api/storage/audio/{session_id}/{part_id}.wav` — 16 kHz mono, whatever
+route it arrived by.
+
+**Adding a column later.** `CREATE TABLE IF NOT EXISTS` does nothing to a table
+that already exists, so a column added after the fact never lands on an existing
+database. `storage._migrate()` is where that gets fixed — `mode` is the worked
+example.
 
 **Why the version stamps.** A score released today may be challenged next term,
 after the rubric and the prompts have moved on. Without recording *which*
@@ -391,15 +459,30 @@ the spec's rules and the graders depend on them.
 Also update `LEVEL_BANDS` in `graders/pathways.py` to match the real mapping
 table — it currently mirrors the placeholder.
 
-### Part 2 has nobody on the other side
+### Working on the live parts (pipecat)
 
-The candidate is asked to *ask the examiner questions* — and nothing answers.
-This is the one part that genuinely needs a real-time conversational AI, and
-`bot/` (Pipecat + Gemini Live) is exactly that. It can be mounted into the same
-FastAPI app (Pipecat runs on uvicorn; expose its WebRTC offer endpoint and share
-`storage.py`).
+`api/app/realtime/` is pipecat. Read `api/AGENTS.md` before touching it — it is
+pipecat's own guidance, and it is not boilerplate. Two of its rules earned their
+place here the hard way:
 
-Canned answers won't work — you can't predict what a candidate will ask.
+- **Don't write a pipecat API from memory.** Run
+  `uvx pipecat-ai-context-hub check-deprecation <Symbol>` first. `EndTaskFrame`
+  looked right, compiled fine, and is deprecated — its replacement,
+  `EndWorkerFrame`, also happens to end the call *gracefully*, so the examiner
+  finishes its closing sentence instead of being cut off mid-word.
+- **Always flush the recording in a `finally`.** A learner who closes the tab
+  leaves the peer connection to rot: no disconnect event arrives, the pipeline
+  never ends, and the audio is never written. Both bots cap the call and flush on
+  the way out, whatever happened. A short recording is evidence someone can
+  review; a missing one means asking them to do it all again.
+
+The two bots differ only in who they are, not in how they work — and the
+difference is the whole point. The examiner (`part2_bot.py`) answers questions and
+stays out of the way. The practice partner (`practice_bot.py`) is a person to talk
+to. Neither ever corrects the speaker mid-conversation: being corrected
+mid-sentence is the fastest way to make someone stop taking risks with language,
+and the risks are where the learning is. The corrections come afterwards, from the
+recording, all at once.
 
 ### Retention
 
