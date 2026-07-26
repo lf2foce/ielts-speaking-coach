@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import Link from "next/link";
+import { SignInButton, UserButton, useUser } from "@clerk/nextjs";
 import { Logo, PrimaryButton } from "@/components/total/shell";
 
 export interface CandidateInfo {
@@ -41,10 +42,22 @@ function Toggle<T extends string>({
 }
 
 export function WelcomeStep({ onBegin }: { onBegin: (info: CandidateInfo) => void }) {
+  const { isLoaded, isSignedIn, user } = useUser();
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [program, setProgram] = useState<CandidateInfo["program"]>("Senior English");
   const [location, setLocation] = useState<CandidateInfo["location"]>("At center");
+
+  // Prefill from the signed-in account, once — but never clobber what they're
+  // typing. Clerk's user loads after mount, so this can't be an initial value;
+  // adjusting state during render (guarded so it runs once per user) is React's
+  // recommended alternative to a setState-in-effect for exactly this case.
+  const [prefilledFor, setPrefilledFor] = useState<string | null>(null);
+  if (isSignedIn && user && prefilledFor !== user.id) {
+    setPrefilledFor(user.id);
+    if (!fullName && user.fullName) setFullName(user.fullName);
+    if (!email && user.primaryEmailAddress) setEmail(user.primaryEmailAddress.emailAddress);
+  }
 
   const canBegin = fullName.trim().length > 0 && email.trim().length > 0;
 
@@ -60,6 +73,26 @@ export function WelcomeStep({ onBegin }: { onBegin: (info: CandidateInfo) => voi
       <p className="mt-2 text-center text-sm text-total-gray">
         Five short parts. Some you answer, one you ask, two are cards you pick.
       </p>
+
+      {/* Auth is optional: signing in makes results portable across devices, but
+          the test itself runs fine as a guest. */}
+      <div className="mt-3 flex min-h-6 items-center justify-center gap-2 text-xs text-total-gray">
+        {!isLoaded ? null : isSignedIn ? (
+          <>
+            <span>Signed in{user?.firstName ? ` as ${user.firstName}` : ""}</span>
+            <UserButton />
+          </>
+        ) : (
+          <SignInButton mode="modal">
+            <button
+              type="button"
+              className="font-semibold text-total-navy underline-offset-2 hover:underline"
+            >
+              Sign in to save your results
+            </button>
+          </SignInButton>
+        )}
+      </div>
 
       <form
         className="mt-6 flex flex-1 flex-col gap-3"

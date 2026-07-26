@@ -1,10 +1,10 @@
 [project]
-name = "total-speaking-api"
+name = "speaking-api"
 version = "0.1.0"
 description = "TOTAL Speaking Placement — evidence pack, dual-grader scoring, practice coaching"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi>=0.115",
+    "fastapi[standard]>=0.115",
     "uvicorn[standard]>=0.32",
     "python-multipart>=0.0.9",
     "pydantic>=2.9",
@@ -18,6 +18,10 @@ dependencies = [
     # inside the wheel, so there's no ffmpeg binary to install and no Docker. See
     # docs/DEPLOYMENT.md.
     "av>=13.0",
+    # Verifies Clerk's session JWT against the public JWKS (RS256) — no Clerk
+    # secret needed on the API side (IDENTITY doc §3). The [crypto] extra pulls in
+    # the RSA backend PyJWKClient needs.
+    "pyjwt[crypto]>=2.9",
 ]
 
 [project.optional-dependencies]

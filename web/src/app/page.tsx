@@ -18,6 +18,7 @@ import {
   questionBank,
 } from "@/lib/question-bank";
 import { createSession, scoreSession, uploadPart, type ScoreResult } from "@/lib/api";
+import { useAuthHeaders } from "@/lib/auth-headers";
 import type { CardTopic, LuckyDrawCard } from "@/types/question-bank";
 import { releaseClips, type RecordedClip } from "@/hooks/use-audio-recorder";
 
@@ -49,6 +50,8 @@ export default function Home() {
   const [pickedTopic, setPickedTopic] = useState<CardTopic | null>(null);
   const [result, setResult] = useState<ScoreResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const getAuthHeaders = useAuthHeaders();
 
   const sessionIdRef = useRef<string | null>(null);
   const clipsRef = useRef<RecordedClip[]>([]);
@@ -98,16 +101,18 @@ export default function Home() {
     // network round-trip before they can start speaking. Parts wait on this
     // promise rather than a resolved id, so an early finisher can't upload
     // before the session exists.
-    sessionReadyRef.current = createSession(info).then(
-      (id) => {
-        sessionIdRef.current = id;
-        return id;
-      },
-      (err) => {
-        setError(err instanceof Error ? err.message : String(err));
-        throw err;
-      }
-    );
+    sessionReadyRef.current = getAuthHeaders()
+      .then((headers) => createSession(info, headers))
+      .then(
+        (id) => {
+          sessionIdRef.current = id;
+          return id;
+        },
+        (err) => {
+          setError(err instanceof Error ? err.message : String(err));
+          throw err;
+        }
+      );
     // Failures surface at scoring time, where there's something useful to say.
     sessionReadyRef.current.catch(() => {});
   };

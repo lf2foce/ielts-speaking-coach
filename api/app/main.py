@@ -20,9 +20,8 @@ import asyncio
 import logging
 import uuid
 from contextlib import asynccontextmanager
-from typing import Annotated
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -30,13 +29,15 @@ from pydantic import BaseModel
 from app.config import (
     ALLOWED_ORIGINS,
     BLOB_READ_WRITE_TOKEN,
+    CLERK_ISSUER,
     DATABASE_URL,
     GOOGLE_API_KEY,
     SCORING_TIMEOUT_SECONDS,
 )
 from app.services import coaching as coaching_service
-from app.services import gemini, pipeline, storage
+from app.services import gemini, pipeline, rate_limit, storage
 from app.services import voice_token as voice_token_service
+from app.services.identity import Identity, RequiredIdentity, SignedInIdentity
 
 # Without this the app's own INFO lines are swallowed (the root logger defaults
 # to WARNING), leaving only pipecat's loguru output — so a bot that silently
@@ -79,6 +80,12 @@ def _warn_about_misconfiguration() -> None:
             ", ".join(ALLOWED_ORIGINS),
         )
 
+    if not CLERK_ISSUER:
+        logger.warning(
+            "CLERK_ISSUER is not set. JWT verification is OFF, so no one can sign in "
+            "— every caller is treated as a guest."
+        )
+
 
 app = FastAPI(title="TOTAL Speaking Placement API", lifespan=lifespan)
 
@@ -111,6 +118,7 @@ def health() -> dict:
         "google_api_key": bool(GOOGLE_API_KEY),
         "database": bool(DATABASE_URL),
         "blob": bool(BLOB_READ_WRITE_TOKEN),
+        "clerk": bool(CLERK_ISSUER),
         "allowed_origins": ALLOWED_ORIGINS,
     }
 
@@ -126,41 +134,77 @@ class SessionOut(BaseModel):
     session_id: str
 
 
-# The principal a request belongs to. Until Clerk auth lands, the browser sends a
-# mock id it generates and keeps (localStorage); afterwards this header goes away
-# and the principal comes from the verified JWT instead. Either way it is stamped
-# onto the session at create (IDENTITY doc §5) — never inferred later from a name.
-PrincipalId = Annotated[str | None, Header(alias="X-Principal-Id")]
+class ClaimIn(BaseModel):
+    guest_id: str
 
 
 @app.post("/sessions", response_model=SessionOut)
-def create_session(candidate: CandidateIn, principal_id: PrincipalId = None) -> SessionOut:
+def create_session(candidate: CandidateIn, identity: RequiredIdentity) -> SessionOut:
     session_id = uuid.uuid4().hex
     storage.create_session(
-        session_id, candidate.model_dump(), mode="placement", principal_id=principal_id
+        session_id,
+        candidate.model_dump(),
+        mode="placement",
+        principal_id=identity.principal_id,
+        tenant_id=identity.tenant_id,
     )
     return SessionOut(session_id=session_id)
 
 
 @app.get("/history")
-def history(principal_id: PrincipalId = None) -> list[dict]:
+def history(identity: RequiredIdentity) -> list[dict]:
     """A principal's past sessions with their outcomes, newest first.
 
-    Mock-principal for now (see the header note above); the shape doesn't change
-    when the real principal arrives from Clerk.
+    The principal is the signed-in user (from the verified JWT) or the guest (from
+    X-Guest-Id); the read is scoped to their tenant (IDENTITY doc §6).
     """
-    if not principal_id:
-        raise HTTPException(400, "X-Principal-Id header is required")
-    return storage.list_history(principal_id)
+    return storage.list_history(identity.principal_id, identity.tenant_id)
+
+
+@app.post("/claim")
+def claim(body: ClaimIn, identity: SignedInIdentity) -> dict:
+    """Merge a guest's sessions into the signed-in account — the "sign in and keep
+    what you did as a guest" step.
+
+    Only ids of the guest_<uuid> shape are accepted, so a signed-in caller can
+    never point this at another principal's real (uuid) sessions and steal them.
+    """
+    if not body.guest_id.startswith("guest_"):
+        raise HTTPException(400, "Only a guest id can be claimed.")
+    moved = storage.claim_guest_sessions(body.guest_id, identity.principal_id, identity.tenant_id)
+    return {"claimed": moved}
+
+
+def _client_ip(request: Request) -> str:
+    """The caller's IP for rate-limiting. Behind FastAPI Cloud's proxy the real
+    client is the first hop in X-Forwarded-For, not request.client."""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _require_owner(session_id: str, identity: Identity) -> None:
+    """403 unless the caller owns this session. Teacher/manager read access is a
+    Phase-2 addition — for now only the owning student reads their own result."""
+    owner = storage.session_owner(session_id)
+    if owner is None:
+        raise HTTPException(404, "Unknown session")
+    if owner != identity.principal_id:
+        raise HTTPException(403, "This isn't your session.")
 
 
 @app.post("/voice-token")
-async def voice_token() -> dict:
+async def voice_token(identity: RequiredIdentity, request: Request) -> dict:
     """Mint a short-lived token so the browser can open its own line to Gemini.
 
-    The audio never touches this server — which is exactly why the server stays
-    plain HTTP and can be deployed anywhere. See `app/services/voice_token.py`.
+    Requires an identity (a guest counts) so a fully anonymous caller can't mint
+    tokens, and is rate-limited per (identity, IP) because every token costs money
+    and guests deliberately don't sign in. The audio never touches this server —
+    which is why it can be deployed anywhere. See `app/services/voice_token.py`.
     """
+    if not rate_limit.allow(f"{identity.principal_id}|{_client_ip(request)}"):
+        raise HTTPException(429, "Too many voice sessions started. Please wait a little.")
     try:
         return await voice_token_service.mint()
     except Exception as exc:
@@ -169,7 +213,7 @@ async def voice_token() -> dict:
 
 
 @app.post("/practice/sessions", response_model=SessionOut)
-def create_practice_session(principal_id: PrincipalId = None) -> SessionOut:
+def create_practice_session(identity: RequiredIdentity) -> SessionOut:
     """Start a practice conversation.
 
     No candidate details: practice places nobody, so there is no reason to hold a
@@ -177,7 +221,13 @@ def create_practice_session(principal_id: PrincipalId = None) -> SessionOut:
     it shows up in that learner's history.
     """
     session_id = uuid.uuid4().hex
-    storage.create_session(session_id, {}, mode="practice", principal_id=principal_id)
+    storage.create_session(
+        session_id,
+        {},
+        mode="practice",
+        principal_id=identity.principal_id,
+        tenant_id=identity.tenant_id,
+    )
     return SessionOut(session_id=session_id)
 
 
@@ -233,7 +283,8 @@ async def review_practice(session_id: str) -> dict:
 
 
 @app.get("/practice/{session_id}/review")
-def get_practice_review(session_id: str) -> dict:
+def get_practice_review(session_id: str, identity: RequiredIdentity) -> dict:
+    _require_owner(session_id, identity)
     review = storage.get_review(session_id)
     if review is None:
         raise HTTPException(404, "No review for this session yet")
@@ -292,7 +343,8 @@ async def score(session_id: str) -> dict:
 
 
 @app.get("/sessions/{session_id}/result")
-def get_result(session_id: str) -> dict:
+def get_result(session_id: str, identity: RequiredIdentity) -> dict:
+    _require_owner(session_id, identity)
     result = storage.get_result(session_id)
     if result is None:
         raise HTTPException(404, "No result for this session yet")
@@ -300,6 +352,10 @@ def get_result(session_id: str) -> dict:
 
 
 @app.get("/review-queue")
-def review_queue() -> list[dict]:
-    """Sessions held for a human (spec §6)."""
+def review_queue(identity: SignedInIdentity) -> list[dict]:
+    """Sessions held for a human (spec §6).
+
+    Signed-in only for now — this exposes candidate names, so it must not be open.
+    Real teacher/manager role-scoping per tenant is Phase 2 (IDENTITY doc §6).
+    """
     return storage.list_held()

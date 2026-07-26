@@ -1,15 +1,12 @@
 import type { CandidateInfo } from "@/components/test-steps/welcome-step";
-import { getMockPrincipalId } from "@/lib/principal";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8000";
 
-/** Identifies the caller to the API. A mock id for now; the Clerk JWT later. Sent
- * on anything that creates a session or reads a history, so the work is stamped
- * to — and listed for — the right person. */
-function principalHeader(): Record<string, string> {
-  const id = getMockPrincipalId();
-  return id ? { "X-Principal-Id": id } : {};
-}
+/** Identifies the caller to the API — a Clerk bearer token when signed in, else
+ * the guest id. Resolved on the client by `useAuthHeaders()` (it needs the Clerk
+ * hook and a fresh short-lived token) and passed into every call that stamps or
+ * reads a person's work, so `api.ts` itself stays framework-agnostic. */
+export type AuthHeaders = Record<string, string>;
 
 export interface Evidence {
   indicator: string;
@@ -75,10 +72,10 @@ export async function fetchVoiceToken(): Promise<{ token: string; model: string 
   return res.json();
 }
 
-export async function createPracticeSession(): Promise<string> {
+export async function createPracticeSession(auth: AuthHeaders): Promise<string> {
   const res = await fetch(`${API_BASE}/practice/sessions`, {
     method: "POST",
-    headers: principalHeader(),
+    headers: auth,
   });
   if (!res.ok) throw new Error(`Couldn't start the conversation (${res.status})`);
   return (await res.json()).session_id as string;
@@ -98,22 +95,34 @@ export interface HistoryItem {
   review?: { summary: string };
 }
 
-export async function fetchHistory(): Promise<HistoryItem[]> {
-  const res = await fetch(`${API_BASE}/history`, { headers: principalHeader() });
+export async function fetchHistory(auth: AuthHeaders): Promise<HistoryItem[]> {
+  const res = await fetch(`${API_BASE}/history`, { headers: auth });
   if (!res.ok) throw new Error(`Couldn't load your history (${res.status})`);
   return res.json();
 }
 
-export async function getResult(sessionId: string): Promise<ScoreResult> {
-  const res = await fetch(`${API_BASE}/sessions/${sessionId}/result`);
+export async function getResult(sessionId: string, auth: AuthHeaders): Promise<ScoreResult> {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/result`, { headers: auth });
   if (!res.ok) throw new Error(`Couldn't load that result (${res.status})`);
   return res.json();
 }
 
-export async function getReview(sessionId: string): Promise<PracticeReview> {
-  const res = await fetch(`${API_BASE}/practice/${sessionId}/review`, { method: "GET" });
+export async function getReview(sessionId: string, auth: AuthHeaders): Promise<PracticeReview> {
+  const res = await fetch(`${API_BASE}/practice/${sessionId}/review`, { headers: auth });
   if (!res.ok) throw new Error(`Couldn't load that review (${res.status})`);
   return res.json();
+}
+
+/** Merge the guest sessions identified by `guestId` into the signed-in account.
+ * Called once on sign-in by ClaimOnLogin; returns how many sessions moved. */
+export async function claimGuestSessions(guestId: string, auth: AuthHeaders): Promise<number> {
+  const res = await fetch(`${API_BASE}/claim`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...auth },
+    body: JSON.stringify({ guest_id: guestId }),
+  });
+  if (!res.ok) throw new Error(`Couldn't merge your guest history (${res.status})`);
+  return (await res.json()).claimed as number;
 }
 
 /** Reviewing means transcribing the whole conversation, measuring it and
@@ -141,10 +150,13 @@ export async function reviewPractice(sessionId: string): Promise<PracticeReview>
   return res.json();
 }
 
-export async function createSession(candidate: CandidateInfo): Promise<string> {
+export async function createSession(
+  candidate: CandidateInfo,
+  auth: AuthHeaders
+): Promise<string> {
   const res = await fetch(`${API_BASE}/sessions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...principalHeader() },
+    headers: { "Content-Type": "application/json", ...auth },
     body: JSON.stringify({
       full_name: candidate.fullName,
       email: candidate.email,

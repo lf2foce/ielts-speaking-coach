@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import { useAuth } from "@clerk/nextjs";
 import { Logo, PrimaryButton, Shell } from "@/components/total/shell";
 import { ResultStep } from "@/components/test-steps/result-step";
 import { PracticeReviewView } from "@/components/practice/practice-review";
@@ -13,6 +14,7 @@ import {
   type PracticeReview,
   type ScoreResult,
 } from "@/lib/api";
+import { useAuthHeaders } from "@/lib/auth-headers";
 
 type View =
   | { kind: "list" }
@@ -82,19 +84,29 @@ export default function HistoryPage() {
   const [listError, setListError] = useState<string | null>(null);
   const [view, setView] = useState<View>({ kind: "list" });
 
+  const { isLoaded } = useAuth();
+  const getAuthHeaders = useAuthHeaders();
+
+  // Wait for Clerk to load before fetching: firing early would resolve to the
+  // guest id even for a signed-in user (isSignedIn is false until loaded) and list
+  // the wrong history. Re-runs when auth settles or changes (e.g. after sign-in),
+  // so signing in reloads the list under the account.
   useEffect(() => {
-    fetchHistory()
+    if (!isLoaded) return;
+    getAuthHeaders()
+      .then((headers) => fetchHistory(headers))
       .then(setItems)
       .catch((err) => setListError(err instanceof Error ? err.message : String(err)));
-  }, []);
+  }, [isLoaded, getAuthHeaders]);
 
   const open = async (item: HistoryItem) => {
     setView({ kind: "loading-detail" });
     try {
+      const headers = await getAuthHeaders();
       if (item.mode === "placement") {
-        setView({ kind: "placement", result: await getResult(item.session_id) });
+        setView({ kind: "placement", result: await getResult(item.session_id, headers) });
       } else {
-        setView({ kind: "practice", review: await getReview(item.session_id) });
+        setView({ kind: "practice", review: await getReview(item.session_id, headers) });
       }
     } catch (err) {
       setView({ kind: "error", message: err instanceof Error ? err.message : String(err) });

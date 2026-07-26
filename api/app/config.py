@@ -61,6 +61,21 @@ ALLOWED_ORIGINS = [
     if origin.strip()
 ]
 
+# Clerk authentication. The API verifies the session JWT statelessly against
+# Clerk's PUBLIC JWKS, so it needs NO Clerk secret — only the web side holds that
+# (IDENTITY doc §3). CLERK_ISSUER is the Frontend API URL: both the pinned `iss`
+# we trust AND where the JWKS lives (CLERK_ISSUER + /.well-known/jwks.json). It
+# differs between Clerk's dev and prod instances, so never hardcode it.
+# CLERK_AUTHORIZED_PARTIES is the allow-list checked against the token's `azp`
+# (the calling origin) — our web origin(s). Left empty, JWT verification is off
+# and everyone is a guest, which is the correct pre-config behaviour.
+CLERK_ISSUER = os.getenv("CLERK_ISSUER", "")
+CLERK_AUTHORIZED_PARTIES = [
+    party.strip()
+    for party in os.getenv("CLERK_AUTHORIZED_PARTIES", "").split(",")
+    if party.strip()
+]
+
 # Audio-quality floors (spec §6 hold triggers). Deliberately lenient for v1 —
 # tune against real recordings before these gate anything for real.
 MIN_SNR_DB = 10.0

@@ -11,6 +11,7 @@ import {
   uploadPart,
   type PracticeReview,
 } from "@/lib/api";
+import { useAuthHeaders } from "@/lib/auth-headers";
 
 type Step = "intro" | "chatting" | "reviewing" | "review";
 
@@ -21,10 +22,12 @@ export default function PracticePage() {
   const [review, setReview] = useState<PracticeReview | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const getAuthHeaders = useAuthHeaders();
+
   const start = async () => {
     setError(null);
     try {
-      setSessionId(await createPracticeSession());
+      setSessionId(await createPracticeSession(await getAuthHeaders()));
       setStep("chatting");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

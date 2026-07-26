@@ -43,6 +43,12 @@ logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16_000
 
+# The one centre tenant every session belongs to for now. A fixed sentinel so
+# init() can create it idempotently. The model is multi-tenant (IDENTITY doc §8:
+# "model for multi-tenant, enforce minimally") — a second centre is a row, not a
+# migration — but on day one there is exactly this one.
+DEFAULT_TENANT_ID = "00000000-0000-0000-0000-000000000001"
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     id           text PRIMARY KEY,
@@ -52,11 +58,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     -- 'placement' is the five-part test that decides a class; 'practice' is a
     -- free conversation that decides nothing. Stored together, never confused.
     mode         text NOT NULL DEFAULT 'placement',
-    -- Who this session belongs to — stamped at create (IDENTITY doc §5). Until
-    -- Clerk auth lands this is a mock id the browser generates and keeps; then it
-    -- becomes the verified principal (clerk_user_id). Nullable only for that
-    -- pre-auth window; the real thing is NOT NULL.
-    principal_id text
+    -- Who this session belongs to — stamped at create (IDENTITY doc §5). Holds
+    -- EITHER a 'guest_<uuid>' (an anonymous browser, no principals row) OR a real
+    -- principals.id (a signed-in user). Text, not a uuid FK, precisely so the two
+    -- can share one column; DB-level uuid/FK hardening waits for a migration tool.
+    principal_id text,
+    -- Which tenant (centre) owns this session. One centre for now (DEFAULT_TENANT_ID),
+    -- but every row already knows its tenant, so a second centre is a row not a
+    -- migration (IDENTITY doc §8). Added via ALTER too, for pre-tenancy databases.
+    tenant_id    text
 );
 
 CREATE TABLE IF NOT EXISTS parts (
@@ -94,6 +104,37 @@ CREATE TABLE IF NOT EXISTS results (
     held                  boolean NOT NULL,
     hold_reasons          jsonb NOT NULL
 );
+
+-- Identity & tenancy (IDENTITY doc §4). The cardinal split: a principal is WHO
+-- you are (one per human, global); a membership is WHAT you may do in a tenant.
+-- Never merged — that is phenau_v3's hardest-won lesson.
+
+-- A real, signed-in person. Guests are NOT here — a guest is just a 'guest_<uuid>'
+-- stamped onto a session — so clerk_user_id can be the honest NOT NULL bridge.
+CREATE TABLE IF NOT EXISTS principals (
+    id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    clerk_user_id text UNIQUE NOT NULL,   -- the durable bridge to Clerk (its `sub`)
+    created_at    timestamptz NOT NULL DEFAULT now()
+);
+
+-- A space that owns data. A centre is a tenant; a B2C user's personal space would
+-- also be one (kind='personal'), so there is never a NULL-tenant special case.
+CREATE TABLE IF NOT EXISTS tenants (
+    id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    kind       text NOT NULL,             -- 'centre' | 'personal'
+    name       text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- A principal's role within one tenant. One role per person per tenant. Flat by
+-- design (IDENTITY doc §6) — a permissions table is the later runway.
+CREATE TABLE IF NOT EXISTS memberships (
+    principal_id uuid NOT NULL REFERENCES principals(id),
+    tenant_id    uuid NOT NULL REFERENCES tenants(id),
+    role         text NOT NULL,           -- 'student' | 'teacher' | 'manager' | 'owner'
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (principal_id, tenant_id)
+);
 """
 
 
@@ -106,11 +147,24 @@ def init() -> None:
         raise RuntimeError("DATABASE_URL is not set — copy api/.env.example to api/.env")
     with connect() as conn:
         conn.execute(SCHEMA)
-        # For a database created before principal_id existed. Postgres's
+        # For databases created before these columns existed. Postgres's
         # ADD COLUMN IF NOT EXISTS makes this idempotent; a real migration tool
         # takes over once the schema starts moving in earnest (IDENTITY doc). The
         # index comes after, so it never references a column that isn't there yet.
         conn.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS principal_id text")
+        conn.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS tenant_id text")
+        # The one centre every session belongs to for now. Fixed id → idempotent.
+        conn.execute(
+            """INSERT INTO tenants (id, kind, name, created_at)
+               VALUES (%s, 'centre', 'TOTAL', now())
+               ON CONFLICT (id) DO NOTHING""",
+            (DEFAULT_TENANT_ID,),
+        )
+        # Backfill: any session from before tenancy belongs to that one centre.
+        conn.execute(
+            "UPDATE sessions SET tenant_id = %s WHERE tenant_id IS NULL",
+            (DEFAULT_TENANT_ID,),
+        )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS sessions_principal_idx "
             "ON sessions (principal_id, created_at DESC)"
@@ -138,19 +192,28 @@ def _now() -> datetime:
 
 
 def create_session(
-    session_id: str, candidate: dict, mode: str = "placement", principal_id: str | None = None
+    session_id: str,
+    candidate: dict,
+    mode: str = "placement",
+    principal_id: str | None = None,
+    tenant_id: str | None = None,
 ) -> None:
     with connect() as conn:
         conn.execute(
-            """INSERT INTO sessions (id, created_at, candidate, status, mode, principal_id)
-               VALUES (%s, %s, %s, %s, %s, %s)""",
-            (session_id, _now(), Jsonb(candidate), "collecting", mode, principal_id),
+            """INSERT INTO sessions (id, created_at, candidate, status, mode, principal_id, tenant_id)
+               VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+            (session_id, _now(), Jsonb(candidate), "collecting", mode, principal_id, tenant_id),
         )
 
 
-def list_history(principal_id: str) -> list[dict]:
+def list_history(principal_id: str, tenant_id: str) -> list[dict]:
     """A principal's past sessions, newest first, each with a one-line summary of
-    its outcome — the score for a placement, the coaching summary for practice."""
+    its outcome — the score for a placement, the coaching summary for practice.
+
+    Scoped to the tenant too (IDENTITY doc §6: no unscoped read). For a guest and
+    for today's single centre this is trivially satisfied, but the filter is the
+    isolation seam a second centre relies on — so it goes in now, not later.
+    """
     with connect() as conn:
         rows = conn.execute(
             """SELECT s.id, s.mode, s.created_at, s.status,
@@ -159,9 +222,9 @@ def list_history(principal_id: str) -> list[dict]:
                FROM sessions s
                LEFT JOIN results r ON r.session_id = s.id
                LEFT JOIN reviews rv ON rv.session_id = s.id
-               WHERE s.principal_id = %s
+               WHERE s.principal_id = %s AND s.tenant_id = %s
                ORDER BY s.created_at DESC""",
-            (principal_id,),
+            (principal_id, tenant_id),
         ).fetchall()
 
     history = []
@@ -189,6 +252,66 @@ def session_exists(session_id: str) -> bool:
     with connect() as conn:
         row = conn.execute("SELECT 1 FROM sessions WHERE id = %s", (session_id,)).fetchone()
     return row is not None
+
+
+def session_owner(session_id: str) -> str | None:
+    """The principal_id stamped on a session (a real uuid or a 'guest_*'), or None
+    if the session doesn't exist. Used to enforce owner-only reads."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT principal_id FROM sessions WHERE id = %s", (session_id,)
+        ).fetchone()
+    return row["principal_id"] if row else None
+
+
+# --- identity: principals, memberships, claim ---------------------------------
+
+
+def find_or_create_principal(clerk_user_id: str) -> str:
+    """The principal id for a Clerk user, creating the row on first sight.
+
+    The ON CONFLICT ... DO UPDATE (a no-op write) rather than DO NOTHING is
+    deliberate: DO NOTHING skips the row on conflict and RETURNING gives nothing,
+    so the no-op update is what lets one statement both insert-or-find and return
+    the id every time.
+    """
+    with connect() as conn:
+        row = conn.execute(
+            """INSERT INTO principals (clerk_user_id, created_at)
+               VALUES (%s, now())
+               ON CONFLICT (clerk_user_id)
+                 DO UPDATE SET clerk_user_id = excluded.clerk_user_id
+               RETURNING id""",
+            (clerk_user_id,),
+        ).fetchone()
+    return str(row["id"])
+
+
+def ensure_membership(principal_id: str, tenant_id: str, role: str = "student") -> None:
+    """Make sure the principal has a role in the tenant. No-op if they already do
+    (their existing role is left untouched — this never demotes anyone)."""
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO memberships (principal_id, tenant_id, role, created_at)
+               VALUES (%s, %s, %s, now())
+               ON CONFLICT (principal_id, tenant_id) DO NOTHING""",
+            (principal_id, tenant_id, role),
+        )
+
+
+def claim_guest_sessions(guest_id: str, principal_id: str, tenant_id: str) -> int:
+    """Re-stamp a guest's sessions onto a real principal — the "sign in and keep
+    what you did as a guest" merge. Returns how many sessions moved.
+
+    Only rows whose principal_id is exactly this guest_<uuid> are touched, so it
+    can never sweep up another person's sessions.
+    """
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE sessions SET principal_id = %s, tenant_id = %s WHERE principal_id = %s",
+            (principal_id, tenant_id, guest_id),
+        )
+        return cur.rowcount
 
 
 # --- audio: decode (PyAV), store (Blob), read back ----------------------------
