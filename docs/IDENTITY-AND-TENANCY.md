@@ -1,9 +1,17 @@
 # Identity & tenancy
 
-**Status: planned, not built.** The API has no auth today; every endpoint is
-open. This is the model to build toward, designed once, up front — because
-identity is the thing that rots quietly if the seams go in wrong, and it is
-agonising to retrofit once there's real data under it.
+**Status: Phase 1 built (student flow), the rest deferred.** Clerk login + guest
+accounts are live; the three tables (`principals`, `tenants`, `memberships`), the
+`tenant_id`/`principal_id` stamps on `sessions`, JWKS JWT verification, guest→account
+claim, and the endpoint auth checks are all in. What is **not** yet built: the
+teacher/manager views, personal-tenant-per-user (one default centre tenant for
+now), and DB-level `uuid`/FK/`NOT NULL` hardening (the columns are `text`, app-
+enforced — see the note in §4). What actually shipped, and the two deliberate
+departures from the design below, are recorded in **§10**.
+
+This document is the model designed once, up front — because identity is the thing
+that rots quietly if the seams go in wrong, and it is agonising to retrofit once
+there's real data under it. The design still stands; §10 is the delta.
 
 It has to hold three shapes at once:
 
@@ -271,17 +279,51 @@ is a row, not a migration.
 
 ## 9. Order of work
 
-1. **Neon + Blob** ([`STORAGE-MIGRATION.md`](./STORAGE-MIGRATION.md)) — now a
-   prerequisite, not a someday. User history has to be durable.
-2. **The three tables + the session columns**, in the same migration.
-3. **Clerk** on web (login) and the API (JWT verification), and `create_session`
-   stamping `principal_id` / `tenant_id` from the verified token.
-4. **Tenant + role checks** on every endpoint (§6), with one default centre
-   tenant.
-5. **The three views** — student (own history), teacher (tenant review queue),
-   manager (tenant admin) — reading the model that's now in place.
-6. **Later:** second centre, iOS, personal tenants for B2C, RLS.
+1. ✅ **Neon + Blob** ([`STORAGE-MIGRATION.md`](./STORAGE-MIGRATION.md)) — done.
+   User history is durable.
+2. ✅ **The three tables + the session columns** — done (via idempotent DDL in
+   `storage.init()`, not a migration tool yet; see §10).
+3. ✅ **Clerk** on web (login) and the API (JWKS JWT verification), and
+   `create_session` stamping `principal_id` / `tenant_id` — done, plus a guest
+   path the original design didn't consider (§10).
+4. ◐ **Endpoint auth checks** — done for the student flow (identity required,
+   owner-only reads, `/voice-token` gated + rate-limited). Role-scoped
+   teacher/manager checks are next.
+5. ◐ **The three views** — student (own history) done. Teacher (tenant review
+   queue) is the next build; manager (tenant admin) deferred until the centre
+   scope is decided.
+6. ⬜ **Later:** second centre, iOS, personal tenants for B2C, RLS, a real
+   migration tool.
 
-Nothing here is code yet. The next real step is deciding whether to start this
-chunk now or ship the single-centre version first — but whenever it starts, the
-seams above go in *before* the data does, not after.
+---
+
+## 10. What actually shipped (and where it departs from the design)
+
+Phase 1 follows this document, with **two deliberate departures** — both made to
+support guests, which §1–§9 didn't consider — and one **deferral**.
+
+**Departure 1 — guests are not principals.** The design has `principals` hold
+every person. In practice a guest has no Clerk id, so putting them in `principals`
+would force `clerk_user_id` nullable and lose the honest `UNIQUE NOT NULL` bridge.
+Instead a **guest is an opaque `guest_<uuid>`** stamped straight onto
+`sessions.principal_id`; `principals` holds only signed-in users. Signing in
+**claims** the guest's sessions into the account (`POST /claim`, `guest_`-prefixed
+ids only). This keeps the §1 model clean for real users and adds a lightweight
+anonymous tier alongside it.
+
+**Departure 2 — `principal_id`/`tenant_id` are `text`, not `uuid` FKs.** §4 wants
+`uuid NOT NULL REFERENCES …`. Because one column now holds *either* a guest id *or*
+a `principals.id`, and because there is no migration tool yet (only idempotent DDL
+in `storage.init()`), the columns are `text` and the references are **app-enforced,
+not DB-enforced**. This matches §8's "enforce minimally; app-level filters are
+enough at first." DB-level uuid/FK/`NOT NULL` hardening waits for a real migration
+tool — exactly the point §4 anticipated.
+
+**Deferral — one default centre tenant, no personal tenants yet.** Every session
+(guest or signed-in) belongs to a single fixed `centre` tenant. Personal-tenant-
+per-user (§2) is deferred; the `kind` column exists so it's a row later, not a
+migration.
+
+The seams that were expensive-later and cheap-now all went in: the three tables,
+the two stamped columns, tenant-scoped reads, and the personal-tenant `kind`. The
+things deferred are all "a row, not a re-architecture" away.

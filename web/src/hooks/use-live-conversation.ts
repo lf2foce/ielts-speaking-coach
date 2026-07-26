@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { LiveConversation } from "@/lib/gemini-live/session";
+import { useAuthHeaders } from "@/lib/auth-headers";
 
 export type LiveStatus = "connecting" | "live" | "ended" | "error";
 
@@ -28,6 +29,8 @@ export function useLiveConversation({
   const [botSpeaking, setBotSpeaking] = useState(false);
   const [userSpeaking, setUserSpeaking] = useState(false);
 
+  const getAuthHeaders = useAuthHeaders();
+
   const liveRef = useRef<LiveConversation | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
@@ -43,6 +46,7 @@ export function useLiveConversation({
       .start({
         systemInstruction,
         opening,
+        authHeaders: getAuthHeaders,
         handlers: {
           onOpen: () => !cancelled && setStatus("live"),
           onBotSpeaking: (s) => !cancelled && setBotSpeaking(s),

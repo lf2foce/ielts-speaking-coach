@@ -136,6 +136,14 @@ export function WelcomeStep({ onBegin }: { onBegin: (info: CandidateInfo) => voi
           >
             View my past results
           </Link>
+          {/* The teacher door — low-key, since most people here are candidates.
+              /review gates itself: non-teachers are told they aren't reviewers. */}
+          <Link
+            href="/review"
+            className="text-center text-[11px] text-total-gray/70 underline-offset-2 hover:underline"
+          >
+            Teacher? Review held results
+          </Link>
         </div>
       </form>
     </div>

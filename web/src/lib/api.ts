@@ -66,8 +66,10 @@ export interface PracticeReview {
 /** A short-lived, single-use credential for the browser's own line to Gemini.
  * The real API key stays on the server — a key in client JavaScript is a key on
  * the internet. */
-export async function fetchVoiceToken(): Promise<{ token: string; model: string }> {
-  const res = await fetch(`${API_BASE}/voice-token`, { method: "POST" });
+export async function fetchVoiceToken(
+  auth: AuthHeaders
+): Promise<{ token: string; model: string }> {
+  const res = await fetch(`${API_BASE}/voice-token`, { method: "POST", headers: auth });
   if (!res.ok) throw new Error("Couldn't reach the voice service.");
   return res.json();
 }
@@ -123,6 +125,40 @@ export async function claimGuestSessions(guestId: string, auth: AuthHeaders): Pr
   });
   if (!res.ok) throw new Error(`Couldn't merge your guest history (${res.status})`);
   return (await res.json()).claimed as number;
+}
+
+// --- teacher review queue ----------------------------------------------------
+
+export interface HeldItem {
+  session_id: string;
+  created_at: string;
+  hold_reasons: string[];
+  candidate: {
+    full_name?: string;
+    email?: string;
+    program?: string;
+    location?: string;
+  };
+}
+
+/** Thrown when the caller isn't a reviewer, so the review page can show "you're
+ * not a teacher" rather than a generic failure. */
+export class NotAReviewerError extends Error {}
+
+export async function fetchReviewQueue(auth: AuthHeaders): Promise<HeldItem[]> {
+  const res = await fetch(`${API_BASE}/review-queue`, { headers: auth });
+  if (res.status === 403) throw new NotAReviewerError("Reviewer access only.");
+  if (!res.ok) throw new Error(`Couldn't load the review queue (${res.status})`);
+  return res.json();
+}
+
+/** A teacher confirms a held result stands, releasing it to the student. */
+export async function releaseResult(sessionId: string, auth: AuthHeaders): Promise<void> {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/release`, {
+    method: "POST",
+    headers: auth,
+  });
+  if (!res.ok) throw new Error(`Couldn't release that result (${res.status})`);
 }
 
 /** Reviewing means transcribing the whole conversation, measuring it and

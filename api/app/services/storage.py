@@ -254,14 +254,14 @@ def session_exists(session_id: str) -> bool:
     return row is not None
 
 
-def session_owner(session_id: str) -> str | None:
-    """The principal_id stamped on a session (a real uuid or a 'guest_*'), or None
-    if the session doesn't exist. Used to enforce owner-only reads."""
+def session_identity(session_id: str) -> dict | None:
+    """The principal_id + tenant_id stamped on a session, or None if it doesn't
+    exist. Used to enforce who may read it: the owner, or a teacher of its tenant."""
     with connect() as conn:
         row = conn.execute(
-            "SELECT principal_id FROM sessions WHERE id = %s", (session_id,)
+            "SELECT principal_id, tenant_id FROM sessions WHERE id = %s", (session_id,)
         ).fetchone()
-    return row["principal_id"] if row else None
+    return dict(row) if row else None
 
 
 # --- identity: principals, memberships, claim ---------------------------------
@@ -297,6 +297,18 @@ def ensure_membership(principal_id: str, tenant_id: str, role: str = "student") 
                ON CONFLICT (principal_id, tenant_id) DO NOTHING""",
             (principal_id, tenant_id, role),
         )
+
+
+def membership_role(principal_id: str, tenant_id: str) -> str | None:
+    """The caller's role in a tenant, or None if they have no membership there.
+    The authorization half of the two-step check (IDENTITY doc §6): tenant scope
+    first, then role."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT role FROM memberships WHERE principal_id = %s AND tenant_id = %s",
+            (principal_id, tenant_id),
+        ).fetchone()
+    return row["role"] if row else None
 
 
 def claim_guest_sessions(guest_id: str, principal_id: str, tenant_id: str) -> int:
@@ -495,13 +507,16 @@ def get_result(session_id: str) -> dict | None:
     return row
 
 
-def list_held() -> list[dict]:
-    """The human-review queue (spec §6)."""
+def list_held(tenant_id: str) -> list[dict]:
+    """The human-review queue for one tenant (spec §6). Tenant-scoped: a teacher at
+    one centre never sees another centre's queue (IDENTITY doc §6)."""
     with connect() as conn:
         rows = conn.execute(
             """SELECT r.session_id, r.created_at, r.hold_reasons, s.candidate
                FROM results r JOIN sessions s ON s.id = r.session_id
-               WHERE r.held ORDER BY r.created_at DESC"""
+               WHERE r.held AND s.tenant_id = %s
+               ORDER BY r.created_at DESC""",
+            (tenant_id,),
         ).fetchall()
     return [
         {
@@ -512,6 +527,21 @@ def list_held() -> list[dict]:
         }
         for row in rows
     ]
+
+
+def release_result(session_id: str) -> bool:
+    """Clear a result's hold — a teacher confirming the score stands. Returns False
+    if there was no held result to release."""
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE results SET held = false WHERE session_id = %s AND held", (session_id,)
+        )
+        released = cur.rowcount > 0
+        if released:
+            conn.execute(
+                "UPDATE sessions SET status = 'released' WHERE id = %s", (session_id,)
+            )
+    return released
 
 
 # --- reviews (practice) -------------------------------------------------------

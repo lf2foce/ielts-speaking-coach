@@ -37,7 +37,12 @@ from app.config import (
 from app.services import coaching as coaching_service
 from app.services import gemini, pipeline, rate_limit, storage
 from app.services import voice_token as voice_token_service
-from app.services.identity import Identity, RequiredIdentity, SignedInIdentity
+from app.services.identity import (
+    Identity,
+    RequiredIdentity,
+    SignedInIdentity,
+    TeacherIdentity,
+)
 
 # Without this the app's own INFO lines are swallowed (the root logger defaults
 # to WARNING), leaving only pipecat's loguru output — so a bot that silently
@@ -184,14 +189,22 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def _require_owner(session_id: str, identity: Identity) -> None:
-    """403 unless the caller owns this session. Teacher/manager read access is a
-    Phase-2 addition — for now only the owning student reads their own result."""
-    owner = storage.session_owner(session_id)
-    if owner is None:
+def _require_can_read(session_id: str, identity: Identity) -> None:
+    """Who may read a session's result/review: its owner, or a teacher/manager of
+    the tenant that owns it (IDENTITY doc §6). A guest is only ever an owner."""
+    info = storage.session_identity(session_id)
+    if info is None:
         raise HTTPException(404, "Unknown session")
-    if owner != identity.principal_id:
-        raise HTTPException(403, "This isn't your session.")
+    if info["principal_id"] == identity.principal_id:
+        return  # the owner
+    if (
+        not identity.is_guest
+        and info["tenant_id"] == identity.tenant_id
+        and storage.membership_role(identity.principal_id, identity.tenant_id)
+        in ("teacher", "manager")
+    ):
+        return  # a reviewer of this session's tenant
+    raise HTTPException(403, "This isn't your session.")
 
 
 @app.post("/voice-token")
@@ -284,7 +297,7 @@ async def review_practice(session_id: str) -> dict:
 
 @app.get("/practice/{session_id}/review")
 def get_practice_review(session_id: str, identity: RequiredIdentity) -> dict:
-    _require_owner(session_id, identity)
+    _require_can_read(session_id, identity)
     review = storage.get_review(session_id)
     if review is None:
         raise HTTPException(404, "No review for this session yet")
@@ -344,7 +357,7 @@ async def score(session_id: str) -> dict:
 
 @app.get("/sessions/{session_id}/result")
 def get_result(session_id: str, identity: RequiredIdentity) -> dict:
-    _require_owner(session_id, identity)
+    _require_can_read(session_id, identity)
     result = storage.get_result(session_id)
     if result is None:
         raise HTTPException(404, "No result for this session yet")
@@ -352,10 +365,21 @@ def get_result(session_id: str, identity: RequiredIdentity) -> dict:
 
 
 @app.get("/review-queue")
-def review_queue(identity: SignedInIdentity) -> list[dict]:
-    """Sessions held for a human (spec §6).
+def review_queue(identity: TeacherIdentity) -> list[dict]:
+    """The tenant's human-review queue (spec §6) — held results a teacher confirms.
+    Teacher/manager only, scoped to their tenant (IDENTITY doc §6)."""
+    return storage.list_held(identity.tenant_id)
 
-    Signed-in only for now — this exposes candidate names, so it must not be open.
-    Real teacher/manager role-scoping per tenant is Phase 2 (IDENTITY doc §6).
-    """
-    return storage.list_held()
+
+@app.post("/sessions/{session_id}/release")
+def release(session_id: str, identity: TeacherIdentity) -> dict:
+    """A teacher confirms a held result stands, releasing it to the student.
+    Scoped to the reviewer's tenant — no reaching into another centre's sessions."""
+    info = storage.session_identity(session_id)
+    if info is None:
+        raise HTTPException(404, "Unknown session")
+    if info["tenant_id"] != identity.tenant_id:
+        raise HTTPException(403, "Not your centre's session.")
+    if not storage.release_result(session_id):
+        raise HTTPException(404, "No held result to release.")
+    return {"released": True}

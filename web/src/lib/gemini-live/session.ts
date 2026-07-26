@@ -29,6 +29,9 @@ export interface LiveOptions {
   /** Sent as the opening turn, so the model speaks first rather than waiting. */
   opening: string;
   voice?: string;
+  /** Resolves the caller's identity headers (a Clerk bearer token, or the guest
+   * id) for the token request — /voice-token requires an identity, guest or not. */
+  authHeaders: () => Promise<Record<string, string>>;
   handlers: LiveHandlers;
 }
 
@@ -52,7 +55,7 @@ export class LiveConversation {
     return this.mic.stream;
   }
 
-  async start({ systemInstruction, opening, voice = "Kore", handlers }: LiveOptions) {
+  async start({ systemInstruction, opening, voice = "Kore", authHeaders, handlers }: LiveOptions) {
     // Starting takes four awaits — token, speaker, socket, mic — and `stop()`
     // can land in any of the gaps between them. React runs effects twice in
     // development, so it reliably does: the first instance is torn down while
@@ -62,7 +65,7 @@ export class LiveConversation {
     // anyway and starts talking — two Gemini sessions, both speaking, over each
     // other. So every await is followed by a check, and anything already opened
     // is closed on the way out.
-    const { token, model } = await fetchVoiceToken();
+    const { token, model } = await fetchVoiceToken(await authHeaders());
     if (this.closed) return;
 
     // The ephemeral token is passed where the SDK expects an API key. It is

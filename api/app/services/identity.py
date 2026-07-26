@@ -124,7 +124,25 @@ def require_signed_in(
     return identity
 
 
+# Roles that may review and release held results. Flat, per IDENTITY doc §6 — a
+# 'manager' is a superset of a 'teacher' for now; the split matters when the
+# manager-only actions (rubrics, seats) arrive.
+_REVIEWER_ROLES = ("teacher", "manager")
+
+
+def require_teacher(
+    identity: Annotated[Identity, Depends(require_signed_in)],
+) -> Identity:
+    """The two-step check (IDENTITY doc §6): a signed-in principal (tenant scope is
+    implicit — they act in their own tenant), then a reviewer role within it."""
+    role = storage.membership_role(identity.principal_id, identity.tenant_id)
+    if role not in _REVIEWER_ROLES:
+        raise HTTPException(403, "Reviewer access only.")
+    return identity
+
+
 # Annotated aliases the routes read as parameter types (mirrors main.py's style).
 OptionalIdentity = Annotated[Identity | None, Depends(resolve_identity)]
 RequiredIdentity = Annotated[Identity, Depends(identity_required)]
 SignedInIdentity = Annotated[Identity, Depends(require_signed_in)]
+TeacherIdentity = Annotated[Identity, Depends(require_teacher)]
