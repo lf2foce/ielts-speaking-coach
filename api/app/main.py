@@ -58,9 +58,10 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    storage.init()
+    await storage.init()
     _warn_about_misconfiguration()
     yield
+    await storage.close()
 
 
 def _warn_about_misconfiguration() -> None:
@@ -154,9 +155,9 @@ ASSIGNABLE_ROLES = ("student", "teacher", "manager")
 
 
 @app.post("/sessions", response_model=SessionOut)
-def create_session(candidate: CandidateIn, identity: RequiredIdentity) -> SessionOut:
+async def create_session(candidate: CandidateIn, identity: RequiredIdentity) -> SessionOut:
     session_id = uuid.uuid4().hex
-    storage.create_session(
+    await storage.create_session(
         session_id,
         candidate.model_dump(),
         mode="placement",
@@ -167,17 +168,17 @@ def create_session(candidate: CandidateIn, identity: RequiredIdentity) -> Sessio
 
 
 @app.get("/history")
-def history(identity: RequiredIdentity) -> list[dict]:
+async def history(identity: RequiredIdentity) -> list[dict]:
     """A principal's past sessions with their outcomes, newest first.
 
     The principal is the signed-in user (from the verified JWT) or the guest (from
     X-Guest-Id); the read is scoped to their tenant (IDENTITY doc §6).
     """
-    return storage.list_history(identity.principal_id, identity.tenant_id)
+    return await storage.list_history(identity.principal_id, identity.tenant_id)
 
 
 @app.post("/claim")
-def claim(body: ClaimIn, identity: SignedInIdentity) -> dict:
+async def claim(body: ClaimIn, identity: SignedInIdentity) -> dict:
     """Merge a guest's sessions into the signed-in account — the "sign in and keep
     what you did as a guest" step.
 
@@ -186,7 +187,9 @@ def claim(body: ClaimIn, identity: SignedInIdentity) -> dict:
     """
     if not body.guest_id.startswith("guest_"):
         raise HTTPException(400, "Only a guest id can be claimed.")
-    moved = storage.claim_guest_sessions(body.guest_id, identity.principal_id, identity.tenant_id)
+    moved = await storage.claim_guest_sessions(
+        body.guest_id, identity.principal_id, identity.tenant_id
+    )
     return {"claimed": moved}
 
 
@@ -199,10 +202,42 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def _require_can_read(session_id: str, identity: Identity) -> None:
+# Upload ceilings. A two-minute webm clip is a few MB and an essay file is
+# kilobytes, so these are generous for every legitimate use — they exist so a
+# hostile client can't feed an unbounded body into memory.
+MAX_AUDIO_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_DOCUMENT_UPLOAD_BYTES = 10 * 1024 * 1024
+
+# Grading calls Gemini Pro — real money per call, like /voice-token. A student
+# grades a handful of things an hour; only a script hits this ceiling.
+GRADE_MAX_PER_HOUR = 12
+
+
+async def _read_limited(file: UploadFile, max_bytes: int) -> bytes:
+    """Read an upload up to a ceiling, 413 beyond it — in chunks, so an oversized
+    body is rejected after one chunk too many rather than materialised in full."""
+    chunks: list[bytes] = []
+    total = 0
+    while chunk := await file.read(1024 * 1024):
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(413, f"File too large (over {max_bytes // (1024 * 1024)}MB).")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _guard_grading_budget(key_owner: str, request: Request) -> None:
+    """One shared budget across the endpoints that spend Gemini money."""
+    if not rate_limit.allow(
+        f"grade|{key_owner}|{_client_ip(request)}", max_per_window=GRADE_MAX_PER_HOUR
+    ):
+        raise HTTPException(429, "Too many gradings in a short time. Please wait a little.")
+
+
+async def _require_can_read(session_id: str, identity: Identity) -> None:
     """Who may read a session's result/review: its owner, or a teacher/manager of
     the tenant that owns it (IDENTITY doc §6). A guest is only ever an owner."""
-    info = storage.session_identity(session_id)
+    info = await storage.session_identity(session_id)
     if info is None:
         raise HTTPException(404, "Unknown session")
     if info["principal_id"] == identity.principal_id:
@@ -210,7 +245,7 @@ def _require_can_read(session_id: str, identity: Identity) -> None:
     if (
         not identity.is_guest
         and info["tenant_id"] == identity.tenant_id
-        and storage.membership_role(identity.principal_id, identity.tenant_id)
+        and await storage.membership_role(identity.principal_id, identity.tenant_id)
         in ("teacher", "manager")
     ):
         return  # a reviewer of this session's tenant
@@ -236,7 +271,7 @@ async def voice_token(identity: RequiredIdentity, request: Request) -> dict:
 
 
 @app.post("/practice/sessions", response_model=SessionOut)
-def create_practice_session(identity: RequiredIdentity) -> SessionOut:
+async def create_practice_session(identity: RequiredIdentity) -> SessionOut:
     """Start a practice conversation.
 
     No candidate details: practice places nobody, so there is no reason to hold a
@@ -244,7 +279,7 @@ def create_practice_session(identity: RequiredIdentity) -> SessionOut:
     it shows up in that learner's history.
     """
     session_id = uuid.uuid4().hex
-    storage.create_session(
+    await storage.create_session(
         session_id,
         {},
         mode="practice",
@@ -265,9 +300,8 @@ RECORDING_POLL_SECONDS = 0.5
 async def _await_recording(session_id: str, part_id: str) -> dict | None:
     deadline = asyncio.get_running_loop().time() + RECORDING_WAIT_SECONDS
     while True:
-        part = next(
-            (p for p in storage.list_parts(session_id) if p["part_id"] == part_id), None
-        )
+        parts = await storage.list_parts(session_id)
+        part = next((p for p in parts if p["part_id"] == part_id), None)
         if part is not None:
             return part
         if asyncio.get_running_loop().time() >= deadline:
@@ -276,12 +310,15 @@ async def _await_recording(session_id: str, part_id: str) -> dict | None:
 
 
 @app.post("/practice/{session_id}/review")
-async def review_practice(session_id: str) -> dict:
+async def review_practice(session_id: str, request: Request) -> dict:
     """Review a finished practice conversation: transcribe it, measure it, coach.
 
-    Deliberately not a score. See `app/services/coaching.py`.
+    Deliberately not a score. See `app/services/coaching.py`. Keyed by the
+    unguessable session id rather than an identity, so the grading budget here
+    is per-IP.
     """
-    if not storage.session_exists(session_id):
+    _guard_grading_budget("anon", request)
+    if not await storage.session_exists(session_id):
         raise HTTPException(404, "Unknown session")
 
     conversation = await _await_recording(session_id, "conversation")
@@ -299,16 +336,16 @@ async def review_practice(session_id: str) -> dict:
         logger.exception("Practice review failed for session %s", session_id)
         raise HTTPException(502, "We couldn't review this conversation.") from exc
 
-    storage.save_review(
+    await storage.save_review(
         session_id, transcript=transcript, features=features, coaching=coaching
     )
     return {"transcript": transcript, "features": features, "coaching": coaching}
 
 
 @app.get("/practice/{session_id}/review")
-def get_practice_review(session_id: str, identity: RequiredIdentity) -> dict:
-    _require_can_read(session_id, identity)
-    review = storage.get_review(session_id)
+async def get_practice_review(session_id: str, identity: RequiredIdentity) -> dict:
+    await _require_can_read(session_id, identity)
+    review = await storage.get_review(session_id)
     if review is None:
         raise HTTPException(404, "No review for this session yet")
     return review
@@ -317,6 +354,7 @@ def get_practice_review(session_id: str, identity: RequiredIdentity) -> dict:
 @app.post("/writing/submissions")
 async def submit_writing(
     identity: RequiredIdentity,
+    request: Request,
     prompt: str = Form(...),
     file: UploadFile = File(...),
 ) -> dict:
@@ -324,14 +362,17 @@ async def submit_writing(
     session stamped with the caller, extracts the text, grades it against the
     candidate's own prompt, and stores the result — one long call, like a review.
     """
-    data = await file.read()
+    # Budget first: it guards the Gemini spend AND the parse CPU behind it.
+    _guard_grading_budget(identity.principal_id, request)
+    data = await _read_limited(file, MAX_DOCUMENT_UPLOAD_BYTES)
     try:
-        essay = document_text.extract_text(file.filename or "", data)
+        # Parsing a docx/pdf is CPU work — off the loop like everything else here.
+        essay = await asyncio.to_thread(document_text.extract_text, file.filename or "", data)
     except (document_text.UnsupportedDocument, document_text.NoExtractableText) as exc:
         raise HTTPException(400, str(exc)) from exc
 
     session_id = uuid.uuid4().hex
-    storage.create_session(
+    await storage.create_session(
         session_id,
         {},
         mode="writing",
@@ -347,7 +388,7 @@ async def submit_writing(
         logger.exception("Writing grade failed for session %s", session_id)
         raise HTTPException(502, "We couldn't grade this writing.") from exc
 
-    storage.save_writing_result(
+    await storage.save_writing_result(
         session_id=session_id,
         prompt=prompt,
         essay=essay,
@@ -363,11 +404,11 @@ async def submit_writing(
 
 
 @app.get("/writing/{session_id}")
-def get_writing(session_id: str, identity: RequiredIdentity) -> dict:
+async def get_writing(session_id: str, identity: RequiredIdentity) -> dict:
     """A stored writing result — for history detail, and a teacher reading a held
     essay. Owner, or a teacher of the session's tenant."""
-    _require_can_read(session_id, identity)
-    result = storage.get_writing_result(session_id)
+    await _require_can_read(session_id, identity)
+    result = await storage.get_writing_result(session_id)
     if result is None:
         raise HTTPException(404, "No writing result for this session")
     return result
@@ -387,15 +428,18 @@ async def upload_part(
     A part can arrive as several clips (Part 1 is four questions); they are
     joined into the single continuous turn the rubric scores.
     """
-    if not storage.session_exists(session_id):
+    if not await storage.session_exists(session_id):
         raise HTTPException(404, "Unknown session")
 
-    chunks = [data for f in audio if (data := await f.read())]
+    chunks = [
+        data for f in audio if (data := await _read_limited(f, MAX_AUDIO_UPLOAD_BYTES))
+    ]
     if not chunks:
         raise HTTPException(400, "Empty audio upload")
 
     try:
-        storage.save_part_audio(session_id, part_id, prompt, chunks)
+        # PyAV decode (CPU) + the Blob upload run in threads inside storage.
+        await storage.save_part_audio(session_id, part_id, prompt, chunks)
     except storage.NoDecodableAudio as exc:
         # The part is simply lost — say so, rather than 500-ing. It shows up as
         # missing audio at scoring time, which holds the result for a human.
@@ -405,8 +449,10 @@ async def upload_part(
 
 
 @app.post("/sessions/{session_id}/score")
-async def score(session_id: str) -> dict:
-    if not storage.session_exists(session_id):
+async def score(session_id: str, request: Request) -> dict:
+    # Scoring runs two Gemini Pro graders — the priciest call in the app.
+    _guard_grading_budget("anon", request)
+    if not await storage.session_exists(session_id):
         raise HTTPException(404, "Unknown session")
     try:
         return await pipeline.score_session(session_id)
@@ -425,71 +471,71 @@ async def score(session_id: str) -> dict:
 
 
 @app.get("/sessions/{session_id}/result")
-def get_result(session_id: str, identity: RequiredIdentity) -> dict:
-    _require_can_read(session_id, identity)
-    result = storage.get_result(session_id)
+async def get_result(session_id: str, identity: RequiredIdentity) -> dict:
+    await _require_can_read(session_id, identity)
+    result = await storage.get_result(session_id)
     if result is None:
         raise HTTPException(404, "No result for this session yet")
     return result
 
 
 @app.get("/sessions/{session_id}/parts")
-def list_session_parts(session_id: str, identity: RequiredIdentity) -> list[dict]:
+async def list_session_parts(session_id: str, identity: RequiredIdentity) -> list[dict]:
     """The recorded parts of a session (id + prompt), so a teacher can pick one to
     hear. Same read rule as the result: the owner, or a teacher of its tenant."""
-    _require_can_read(session_id, identity)
-    return storage.list_parts(session_id)
+    await _require_can_read(session_id, identity)
+    return await storage.list_parts(session_id)
 
 
 @app.get("/sessions/{session_id}/parts/{part_id}/audio")
-def part_audio(session_id: str, part_id: str, identity: RequiredIdentity) -> Response:
+async def part_audio(session_id: str, part_id: str, identity: RequiredIdentity) -> Response:
     """Stream one part's recording so a teacher can listen before releasing. The
     Blob store is private (student audio is PII), so the bytes are proxied here
     behind the same owner/teacher check — never handed out as a public URL."""
-    _require_can_read(session_id, identity)
-    data = storage.get_part_audio_bytes(session_id, part_id)
+    await _require_can_read(session_id, identity)
+    data = await storage.get_part_audio_bytes(session_id, part_id)
     if data is None:
         raise HTTPException(404, "No audio for that part")
     return Response(content=data, media_type="audio/wav")
 
 
 @app.get("/review-queue")
-def review_queue(identity: TeacherIdentity) -> list[dict]:
+async def review_queue(identity: TeacherIdentity) -> list[dict]:
     """The tenant's human-review queue (spec §6) — held results a teacher confirms.
     Teacher/manager only, scoped to their tenant (IDENTITY doc §6)."""
-    return storage.list_held(identity.tenant_id)
+    return await storage.list_held(identity.tenant_id)
 
 
 @app.post("/sessions/{session_id}/release")
-def release(session_id: str, identity: TeacherIdentity) -> dict:
+async def release(session_id: str, identity: TeacherIdentity) -> dict:
     """A teacher confirms a held result stands, releasing it to the student.
     Scoped to the reviewer's tenant — no reaching into another centre's sessions."""
-    info = storage.session_identity(session_id)
+    info = await storage.session_identity(session_id)
     if info is None:
         raise HTTPException(404, "Unknown session")
     if info["tenant_id"] != identity.tenant_id:
         raise HTTPException(403, "Not your centre's session.")
-    if not storage.release_result(session_id):
+    if not await storage.release_result(session_id):
         raise HTTPException(404, "No held result to release.")
     return {"released": True}
 
 
 @app.get("/dashboard")
-def dashboard(identity: TeacherIdentity) -> dict:
+async def dashboard(identity: TeacherIdentity) -> dict:
     """The whole-centre picture — counts, level/band distributions, common
     weaknesses, weekly activity, recent sessions. Staff only (teacher/manager),
     scoped to their tenant like every other read."""
-    return storage.dashboard_stats(identity.tenant_id)
+    return await storage.dashboard_stats(identity.tenant_id)
 
 
 @app.get("/members")
-def members(identity: ManagerIdentity) -> list[dict]:
+async def members(identity: ManagerIdentity) -> list[dict]:
     """The tenant's members and their roles, for the manager screen."""
-    return storage.list_members(identity.tenant_id)
+    return await storage.list_members(identity.tenant_id)
 
 
 @app.post("/members/{principal_id}/role")
-def set_member_role(principal_id: str, body: RoleIn, identity: ManagerIdentity) -> dict:
+async def set_member_role(principal_id: str, body: RoleIn, identity: ManagerIdentity) -> dict:
     """Change a member's role within the manager's tenant.
 
     A manager can't change their OWN role here — that both prevents self-lockout
@@ -499,6 +545,6 @@ def set_member_role(principal_id: str, body: RoleIn, identity: ManagerIdentity) 
         raise HTTPException(400, f"Role must be one of {', '.join(ASSIGNABLE_ROLES)}.")
     if principal_id == identity.principal_id:
         raise HTTPException(403, "You can't change your own role.")
-    if not storage.set_member_role(principal_id, identity.tenant_id, body.role):
+    if not await storage.set_member_role(principal_id, identity.tenant_id, body.role):
         raise HTTPException(404, "No such member in your centre.")
     return {"principal_id": principal_id, "role": body.role}

@@ -18,6 +18,7 @@ a call, and the browser will refresh the ~60s token and retry.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Annotated
@@ -88,7 +89,7 @@ def _bearer_token(authorization: str | None) -> str | None:
     return None
 
 
-def resolve_identity(
+async def resolve_identity(
     authorization: Annotated[str | None, Header()] = None,
     x_guest_id: Annotated[str | None, Header(alias="X-Guest-Id")] = None,
     x_user_email: Annotated[str | None, Header(alias="X-User-Email")] = None,
@@ -97,7 +98,9 @@ def resolve_identity(
     token = _bearer_token(authorization)
     if token and CLERK_ISSUER:
         try:
-            claims = _verifier.verify(token)
+            # PyJWKClient may fetch the JWKS over the network and the RSA check is
+            # CPU work — both sync, so they run in a thread, not on the loop.
+            claims = await asyncio.to_thread(_verifier.verify, token)
         except Exception as exc:  # noqa: BLE001 — any verify failure means "not signed in"
             logger.info("Rejected a bearer token, treating caller as anonymous: %s", exc)
         else:
@@ -105,8 +108,8 @@ def resolve_identity(
             # own claim (authoritative, if the instance is configured to include it),
             # else the client-sent header. Identity is `sub`, never the email.
             email = claims.get("email") or x_user_email
-            principal_id = storage.find_or_create_principal(claims["sub"], email)
-            storage.ensure_membership(principal_id, storage.DEFAULT_TENANT_ID, "student")
+            principal_id = await storage.find_or_create_principal(claims["sub"], email)
+            await storage.ensure_membership(principal_id, storage.DEFAULT_TENANT_ID, "student")
             return Identity(principal_id, storage.DEFAULT_TENANT_ID, is_guest=False)
 
     if x_guest_id:
@@ -137,22 +140,22 @@ def require_signed_in(
 _REVIEWER_ROLES = ("teacher", "manager")
 
 
-def require_teacher(
+async def require_teacher(
     identity: Annotated[Identity, Depends(require_signed_in)],
 ) -> Identity:
     """The two-step check (IDENTITY doc §6): a signed-in principal (tenant scope is
     implicit — they act in their own tenant), then a reviewer role within it."""
-    role = storage.membership_role(identity.principal_id, identity.tenant_id)
+    role = await storage.membership_role(identity.principal_id, identity.tenant_id)
     if role not in _REVIEWER_ROLES:
         raise HTTPException(403, "Reviewer access only.")
     return identity
 
 
-def require_manager(
+async def require_manager(
     identity: Annotated[Identity, Depends(require_signed_in)],
 ) -> Identity:
     """Manages the tenant's members and roles — 'manager' or 'owner' only."""
-    role = storage.membership_role(identity.principal_id, identity.tenant_id)
+    role = await storage.membership_role(identity.principal_id, identity.tenant_id)
     if role not in ("manager", "owner"):
         raise HTTPException(403, "Manager access only.")
     return identity

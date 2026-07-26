@@ -5,15 +5,21 @@ handed to it — so swapping the floor from SQLite + local files to Neon + Blob 
 invisible to everything downstream. That was the point of routing all storage
 through one place.
 
-Two things are worth knowing before changing it:
+Three things are worth knowing before changing it:
 
+- **Everything is async over one connection pool.** The API is asyncio; a sync
+  DB call here would stall every in-flight request for the length of a Neon
+  round-trip. Connections come from an `AsyncConnectionPool` (opened lazily,
+  closed by the app's lifespan), so a request costs a pool checkout, not a TLS
+  handshake. `pool.connection()` commits on clean exit and rolls back on error —
+  the same contract the old per-call connection had.
 - **Audio is read back through `open_part_audio`, not a path.** The recording
   lives in Blob now, so a caller can't just open a file. The context manager
   fetches it into a temp file and yields a local `Path`, so `audio_features` and
   `gemini` keep taking a plain `Path` and never learn where the bytes live.
-- **Decoding is pure Python (PyAV), no ffmpeg binary.** The browser records
-  webm/opus; PyAV's wheel bundles the codecs, so there's nothing to `apt install`
-  and no Docker. Only this module decodes — `gemini` reads the stored WAV as-is.
+- **Decoding is pure Python (PyAV), no ffmpeg binary** — and CPU-bound, so it
+  runs in a worker thread, as do the calls into the (sync) Vercel Blob SDK. Only
+  this module decodes — `gemini` reads the stored WAV as-is.
 """
 
 from __future__ import annotations
@@ -24,8 +30,8 @@ import io
 import json
 import logging
 import wave
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,6 +41,7 @@ import psycopg
 from av.audio.resampler import AudioResampler
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool
 from vercel import blob
 
 from app.config import BLOB_READ_WRITE_TOKEN, DATABASE_URL
@@ -164,47 +171,80 @@ class NoDecodableAudio(Exception):
     """Every clip in the part was empty or undecodable."""
 
 
-def init() -> None:
-    if not DATABASE_URL:
-        raise RuntimeError("DATABASE_URL is not set — copy api/.env.example to api/.env")
-    with connect() as conn:
-        conn.execute(SCHEMA)
+# --- the pool -----------------------------------------------------------------
+
+_pool: AsyncConnectionPool | None = None
+
+
+async def _ensure_pool() -> AsyncConnectionPool:
+    """The process-wide connection pool, opened on first use.
+
+    Lazy rather than import-time so scripts and tests can import this module
+    without a database, and so the pool is created on the running event loop.
+    """
+    global _pool
+    if _pool is None:
+        if not DATABASE_URL:
+            raise RuntimeError("DATABASE_URL is not set — copy api/.env.example to api/.env")
+        pool = AsyncConnectionPool(
+            DATABASE_URL,
+            min_size=1,
+            max_size=10,
+            open=False,
+            kwargs={"row_factory": dict_row},
+            # Neon quietly drops idle connections; checking at checkout swaps a
+            # dead one for a fresh one instead of failing the request.
+            check=AsyncConnectionPool.check_connection,
+        )
+        await pool.open()
+        _pool = pool
+    return _pool
+
+
+@asynccontextmanager
+async def connect() -> AsyncIterator[psycopg.AsyncConnection]:
+    """One pooled connection for one unit of work. Commits on clean exit, rolls
+    back on exception — `pool.connection()`'s contract, same as the old
+    connection-per-call version."""
+    pool = await _ensure_pool()
+    async with pool.connection() as conn:
+        yield conn
+
+
+async def close() -> None:
+    """Shut the pool down (the app's lifespan calls this on exit)."""
+    global _pool
+    if _pool is not None:
+        await _pool.close()
+        _pool = None
+
+
+async def init() -> None:
+    async with connect() as conn:
+        await conn.execute(SCHEMA)
         # For databases created before these columns existed. Postgres's
         # ADD COLUMN IF NOT EXISTS makes this idempotent; a real migration tool
         # takes over once the schema starts moving in earnest (IDENTITY doc). The
         # index comes after, so it never references a column that isn't there yet.
-        conn.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS principal_id text")
-        conn.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS tenant_id text")
-        conn.execute("ALTER TABLE principals ADD COLUMN IF NOT EXISTS email text")
+        await conn.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS principal_id text")
+        await conn.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS tenant_id text")
+        await conn.execute("ALTER TABLE principals ADD COLUMN IF NOT EXISTS email text")
         # The one centre every session belongs to for now. Fixed id → idempotent.
-        conn.execute(
+        await conn.execute(
             """INSERT INTO tenants (id, kind, name, created_at)
                VALUES (%s, 'centre', 'TOTAL', now())
                ON CONFLICT (id) DO NOTHING""",
             (DEFAULT_TENANT_ID,),
         )
         # Backfill: any session from before tenancy belongs to that one centre.
-        conn.execute(
+        await conn.execute(
             "UPDATE sessions SET tenant_id = %s WHERE tenant_id IS NULL",
             (DEFAULT_TENANT_ID,),
         )
-        conn.execute(
+        await conn.execute(
             "CREATE INDEX IF NOT EXISTS sessions_principal_idx "
             "ON sessions (principal_id, created_at DESC)"
         )
-
-
-@contextmanager
-def connect() -> Iterator[psycopg.Connection]:
-    # One connection per operation. Neon's pooled endpoint (the URL must be the
-    # `-pooler` host) absorbs the churn. If per-call TLS setup ever shows up as
-    # latency under load, add psycopg_pool here — it's the one spot that changes.
-    conn = psycopg.connect(DATABASE_URL, row_factory=dict_row)
-    try:
-        yield conn
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def _now() -> datetime:
@@ -214,22 +254,22 @@ def _now() -> datetime:
 # --- sessions -----------------------------------------------------------------
 
 
-def create_session(
+async def create_session(
     session_id: str,
     candidate: dict,
     mode: str = "placement",
     principal_id: str | None = None,
     tenant_id: str | None = None,
 ) -> None:
-    with connect() as conn:
-        conn.execute(
+    async with connect() as conn:
+        await conn.execute(
             """INSERT INTO sessions (id, created_at, candidate, status, mode, principal_id, tenant_id)
                VALUES (%s, %s, %s, %s, %s, %s, %s)""",
             (session_id, _now(), Jsonb(candidate), "collecting", mode, principal_id, tenant_id),
         )
 
 
-def list_history(principal_id: str, tenant_id: str) -> list[dict]:
+async def list_history(principal_id: str, tenant_id: str) -> list[dict]:
     """A principal's past sessions, newest first, each with a one-line summary of
     its outcome — the score for a placement, the coaching summary for practice.
 
@@ -237,8 +277,8 @@ def list_history(principal_id: str, tenant_id: str) -> list[dict]:
     for today's single centre this is trivially satisfied, but the filter is the
     isolation seam a second centre relies on — so it goes in now, not later.
     """
-    with connect() as conn:
-        rows = conn.execute(
+    async with connect() as conn:
+        cur = await conn.execute(
             """SELECT s.id, s.mode, s.created_at, s.status,
                       r.pathways, r.ielts, r.held AS r_held,
                       rv.coaching,
@@ -250,7 +290,8 @@ def list_history(principal_id: str, tenant_id: str) -> list[dict]:
                WHERE s.principal_id = %s AND s.tenant_id = %s
                ORDER BY s.created_at DESC""",
             (principal_id, tenant_id),
-        ).fetchall()
+        )
+        rows = await cur.fetchall()
 
     history = []
     for row in rows:
@@ -278,26 +319,28 @@ def list_history(principal_id: str, tenant_id: str) -> list[dict]:
     return history
 
 
-def session_exists(session_id: str) -> bool:
-    with connect() as conn:
-        row = conn.execute("SELECT 1 FROM sessions WHERE id = %s", (session_id,)).fetchone()
+async def session_exists(session_id: str) -> bool:
+    async with connect() as conn:
+        cur = await conn.execute("SELECT 1 FROM sessions WHERE id = %s", (session_id,))
+        row = await cur.fetchone()
     return row is not None
 
 
-def session_identity(session_id: str) -> dict | None:
+async def session_identity(session_id: str) -> dict | None:
     """The principal_id + tenant_id stamped on a session, or None if it doesn't
     exist. Used to enforce who may read it: the owner, or a teacher of its tenant."""
-    with connect() as conn:
-        row = conn.execute(
+    async with connect() as conn:
+        cur = await conn.execute(
             "SELECT principal_id, tenant_id FROM sessions WHERE id = %s", (session_id,)
-        ).fetchone()
+        )
+        row = await cur.fetchone()
     return dict(row) if row else None
 
 
 # --- identity: principals, memberships, claim ---------------------------------
 
 
-def find_or_create_principal(clerk_user_id: str, email: str | None = None) -> str:
+async def find_or_create_principal(clerk_user_id: str, email: str | None = None) -> str:
     """The principal id for a Clerk user, creating the row on first sight and
     refreshing its display email when one is supplied.
 
@@ -306,23 +349,24 @@ def find_or_create_principal(clerk_user_id: str, email: str | None = None) -> st
     on conflict, so RETURNING would give nothing for an existing user. COALESCE
     keeps a previously-stored email if this sign-in didn't carry one.
     """
-    with connect() as conn:
-        row = conn.execute(
+    async with connect() as conn:
+        cur = await conn.execute(
             """INSERT INTO principals (clerk_user_id, email, created_at)
                VALUES (%s, %s, now())
                ON CONFLICT (clerk_user_id)
                  DO UPDATE SET email = COALESCE(excluded.email, principals.email)
                RETURNING id""",
             (clerk_user_id, email),
-        ).fetchone()
+        )
+        row = await cur.fetchone()
     return str(row["id"])
 
 
-def ensure_membership(principal_id: str, tenant_id: str, role: str = "student") -> None:
+async def ensure_membership(principal_id: str, tenant_id: str, role: str = "student") -> None:
     """Make sure the principal has a role in the tenant. No-op if they already do
     (their existing role is left untouched — this never demotes anyone)."""
-    with connect() as conn:
-        conn.execute(
+    async with connect() as conn:
+        await conn.execute(
             """INSERT INTO memberships (principal_id, tenant_id, role, created_at)
                VALUES (%s, %s, %s, now())
                ON CONFLICT (principal_id, tenant_id) DO NOTHING""",
@@ -330,29 +374,31 @@ def ensure_membership(principal_id: str, tenant_id: str, role: str = "student") 
         )
 
 
-def membership_role(principal_id: str, tenant_id: str) -> str | None:
+async def membership_role(principal_id: str, tenant_id: str) -> str | None:
     """The caller's role in a tenant, or None if they have no membership there.
     The authorization half of the two-step check (IDENTITY doc §6): tenant scope
     first, then role."""
-    with connect() as conn:
-        row = conn.execute(
+    async with connect() as conn:
+        cur = await conn.execute(
             "SELECT role FROM memberships WHERE principal_id = %s AND tenant_id = %s",
             (principal_id, tenant_id),
-        ).fetchone()
+        )
+        row = await cur.fetchone()
     return row["role"] if row else None
 
 
-def list_members(tenant_id: str) -> list[dict]:
+async def list_members(tenant_id: str) -> list[dict]:
     """Everyone with a membership in a tenant, for the manager screen. Identified
     by email (a display label); clerk_user_id is the real, opaque identity."""
-    with connect() as conn:
-        rows = conn.execute(
+    async with connect() as conn:
+        cur = await conn.execute(
             """SELECT p.id, p.email, p.clerk_user_id, m.role
                FROM memberships m JOIN principals p ON p.id = m.principal_id
                WHERE m.tenant_id = %s
                ORDER BY m.role, p.email NULLS LAST, p.created_at""",
             (tenant_id,),
-        ).fetchall()
+        )
+        rows = await cur.fetchall()
     return [
         {
             "principal_id": str(row["id"]),
@@ -364,26 +410,26 @@ def list_members(tenant_id: str) -> list[dict]:
     ]
 
 
-def set_member_role(principal_id: str, tenant_id: str, role: str) -> bool:
+async def set_member_role(principal_id: str, tenant_id: str, role: str) -> bool:
     """Change a member's role within a tenant. Returns False if that person has no
     membership in this tenant (so a manager can't touch another centre's member)."""
-    with connect() as conn:
-        cur = conn.execute(
+    async with connect() as conn:
+        cur = await conn.execute(
             "UPDATE memberships SET role = %s WHERE principal_id = %s AND tenant_id = %s",
             (role, principal_id, tenant_id),
         )
         return cur.rowcount > 0
 
 
-def claim_guest_sessions(guest_id: str, principal_id: str, tenant_id: str) -> int:
+async def claim_guest_sessions(guest_id: str, principal_id: str, tenant_id: str) -> int:
     """Re-stamp a guest's sessions onto a real principal — the "sign in and keep
     what you did as a guest" merge. Returns how many sessions moved.
 
     Only rows whose principal_id is exactly this guest_<uuid> are touched, so it
     can never sweep up another person's sessions.
     """
-    with connect() as conn:
-        cur = conn.execute(
+    async with connect() as conn:
+        cur = await conn.execute(
             "UPDATE sessions SET principal_id = %s, tenant_id = %s WHERE principal_id = %s",
             (principal_id, tenant_id, guest_id),
         )
@@ -416,6 +462,11 @@ def _decode_pcm(chunk: bytes) -> bytes | None:
     return bytes(out) or None
 
 
+def _decode_chunks(chunks: list[bytes]) -> bytes:
+    """Decode every readable clip and join them into one continuous PCM stream."""
+    return b"".join(decoded for c in chunks if (decoded := _decode_pcm(c)) is not None)
+
+
 def _pcm_to_wav_bytes(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wf:
@@ -427,7 +478,8 @@ def _pcm_to_wav_bytes(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
 
 
 def _put_audio(session_id: str, part_id: str, wav_bytes: bytes) -> str:
-    """Store a part's WAV in the private Blob store; return its URL."""
+    """Store a part's WAV in the private Blob store; return its URL. Sync (the
+    Blob SDK is sync) — callers run it in a thread."""
     result = blob.put(
         f"{session_id}/{part_id}.wav",
         wav_bytes,
@@ -439,9 +491,9 @@ def _put_audio(session_id: str, part_id: str, wav_bytes: bytes) -> str:
     return result.url
 
 
-def _record_part(session_id: str, part_id: str, prompt: str, audio_url: str) -> None:
-    with connect() as conn:
-        conn.execute(
+async def _record_part(session_id: str, part_id: str, prompt: str, audio_url: str) -> None:
+    async with connect() as conn:
+        await conn.execute(
             """INSERT INTO parts (session_id, part_id, prompt, audio_url, created_at)
                VALUES (%s, %s, %s, %s, %s)
                ON CONFLICT (session_id, part_id) DO UPDATE SET
@@ -452,16 +504,24 @@ def _record_part(session_id: str, part_id: str, prompt: str, audio_url: str) -> 
         )
 
 
-def save_part_audio(session_id: str, part_id: str, prompt: str, chunks: list[bytes]) -> None:
-    """Store a part uploaded by the browser as one or more webm clips."""
-    pcm = b"".join(decoded for c in chunks if (decoded := _decode_pcm(c)) is not None)
+async def save_part_audio(
+    session_id: str, part_id: str, prompt: str, chunks: list[bytes]
+) -> None:
+    """Store a part uploaded by the browser as one or more webm clips.
+
+    The PyAV decode is CPU work and the Blob put is a sync network call — both go
+    to a thread so neither stalls the event loop.
+    """
+    pcm = await asyncio.to_thread(_decode_chunks, chunks)
     if not pcm:
         raise NoDecodableAudio("no clip in this part contained readable audio")
-    audio_url = _put_audio(session_id, part_id, _pcm_to_wav_bytes(pcm))
-    _record_part(session_id, part_id, prompt, audio_url)
+    audio_url = await asyncio.to_thread(
+        _put_audio, session_id, part_id, _pcm_to_wav_bytes(pcm)
+    )
+    await _record_part(session_id, part_id, prompt, audio_url)
 
 
-def save_part_pcm(
+async def save_part_pcm(
     session_id: str, part_id: str, prompt: str, pcm: bytes, sample_rate: int
 ) -> None:
     """Store a part that arrives as raw PCM (the parked server-side recorder).
@@ -469,8 +529,10 @@ def save_part_pcm(
     Kept for `app/_parked_pipecat/`, which hands over decoded samples rather than
     webm. The live flow uploads webm and uses `save_part_audio`.
     """
-    audio_url = _put_audio(session_id, part_id, _pcm_to_wav_bytes(pcm, sample_rate))
-    _record_part(session_id, part_id, prompt, audio_url)
+    audio_url = await asyncio.to_thread(
+        _put_audio, session_id, part_id, _pcm_to_wav_bytes(pcm, sample_rate)
+    )
+    await _record_part(session_id, part_id, prompt, audio_url)
 
 
 @asynccontextmanager
@@ -478,13 +540,14 @@ async def open_part_audio(session_id: str, part_id: str) -> AsyncIterator[Path]:
     """Yield a LOCAL path to a part's audio, fetched from Blob into a temp file.
 
     Callers keep working with a plain `Path` and never learn the bytes live in
-    Blob. The download is a network round-trip, so it runs off the event loop.
+    Blob. The download runs in a thread — the Blob SDK is sync.
     """
-    with connect() as conn:
-        row = conn.execute(
+    async with connect() as conn:
+        cur = await conn.execute(
             "SELECT audio_url FROM parts WHERE session_id = %s AND part_id = %s",
             (session_id, part_id),
-        ).fetchone()
+        )
+        row = await cur.fetchone()
     if row is None:
         raise FileNotFoundError(f"no stored audio for {session_id}/{part_id}")
 
@@ -498,29 +561,35 @@ async def open_part_audio(session_id: str, part_id: str) -> AsyncIterator[Path]:
         yield path
 
 
-def list_parts(session_id: str) -> list[dict]:
+async def list_parts(session_id: str) -> list[dict]:
     """The parts of a session, in order — id and prompt only. The audio itself is
     fetched separately via `open_part_audio`."""
-    with connect() as conn:
-        rows = conn.execute(
+    async with connect() as conn:
+        cur = await conn.execute(
             "SELECT part_id, prompt FROM parts WHERE session_id = %s ORDER BY part_id",
             (session_id,),
-        ).fetchall()
+        )
+        rows = await cur.fetchall()
     return list(rows)
 
 
-def get_part_audio_bytes(session_id: str, part_id: str) -> bytes | None:
+async def get_part_audio_bytes(session_id: str, part_id: str) -> bytes | None:
     """The stored WAV bytes for one part, or None if there's no such part. Used to
     stream a recording to a teacher reviewing a held result — the Blob store is
     private, so the bytes are proxied through the API, never a public URL."""
-    with connect() as conn:
-        row = conn.execute(
+    async with connect() as conn:
+        cur = await conn.execute(
             "SELECT audio_url FROM parts WHERE session_id = %s AND part_id = %s",
             (session_id, part_id),
-        ).fetchone()
+        )
+        row = await cur.fetchone()
     if row is None:
         return None
-    return blob.get(row["audio_url"], access="private", token=BLOB_READ_WRITE_TOKEN).content
+
+    def _download() -> bytes:
+        return blob.get(row["audio_url"], access="private", token=BLOB_READ_WRITE_TOKEN).content
+
+    return await asyncio.to_thread(_download)
 
 
 # --- results (placement) ------------------------------------------------------
@@ -530,7 +599,7 @@ def evidence_hash(evidence: list[dict]) -> str:
     return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
 
 
-def save_result(
+async def save_result(
     *,
     session_id: str,
     evidence: list[dict],
@@ -544,8 +613,8 @@ def save_result(
     grader_model: str,
     prompt_version: str,
 ) -> None:
-    with connect() as conn:
-        conn.execute(
+    async with connect() as conn:
+        await conn.execute(
             """INSERT INTO results (
                  session_id, created_at, evidence_hash, rubric_version,
                  mapping_table_version, grader_model, prompt_version,
@@ -567,17 +636,18 @@ def save_result(
                 held, Jsonb(hold_reasons),
             ),
         )
-        conn.execute(
+        await conn.execute(
             "UPDATE sessions SET status = %s WHERE id = %s",
             ("held" if held else "released", session_id),
         )
 
 
-def get_result(session_id: str) -> dict | None:
-    with connect() as conn:
-        row = conn.execute(
+async def get_result(session_id: str) -> dict | None:
+    async with connect() as conn:
+        cur = await conn.execute(
             "SELECT * FROM results WHERE session_id = %s", (session_id,)
-        ).fetchone()
+        )
+        row = await cur.fetchone()
     if row is None:
         return None
     # jsonb columns come back as Python objects already; timestamps as datetimes.
@@ -585,17 +655,18 @@ def get_result(session_id: str) -> dict | None:
     return row
 
 
-def list_held(tenant_id: str) -> list[dict]:
+async def list_held(tenant_id: str) -> list[dict]:
     """The human-review queue for one tenant (spec §6). Tenant-scoped: a teacher at
     one centre never sees another centre's queue (IDENTITY doc §6)."""
-    with connect() as conn:
-        rows = conn.execute(
+    async with connect() as conn:
+        cur = await conn.execute(
             """SELECT r.session_id, r.created_at, r.hold_reasons, s.candidate
                FROM results r JOIN sessions s ON s.id = r.session_id
                WHERE r.held AND s.tenant_id = %s
                ORDER BY r.created_at DESC""",
             (tenant_id,),
-        ).fetchall()
+        )
+        rows = await cur.fetchall()
     return [
         {
             "session_id": row["session_id"],
@@ -607,16 +678,16 @@ def list_held(tenant_id: str) -> list[dict]:
     ]
 
 
-def release_result(session_id: str) -> bool:
+async def release_result(session_id: str) -> bool:
     """Clear a result's hold — a teacher confirming the score stands. Returns False
     if there was no held result to release."""
-    with connect() as conn:
-        cur = conn.execute(
+    async with connect() as conn:
+        cur = await conn.execute(
             "UPDATE results SET held = false WHERE session_id = %s AND held", (session_id,)
         )
         released = cur.rowcount > 0
         if released:
-            conn.execute(
+            await conn.execute(
                 "UPDATE sessions SET status = 'released' WHERE id = %s", (session_id,)
             )
     return released
@@ -625,9 +696,11 @@ def release_result(session_id: str) -> bool:
 # --- reviews (practice) -------------------------------------------------------
 
 
-def save_review(session_id: str, *, transcript: str, features: dict, coaching: dict) -> None:
-    with connect() as conn:
-        conn.execute(
+async def save_review(
+    session_id: str, *, transcript: str, features: dict, coaching: dict
+) -> None:
+    async with connect() as conn:
+        await conn.execute(
             """INSERT INTO reviews (session_id, created_at, transcript, features, coaching)
                VALUES (%s, %s, %s, %s, %s)
                ON CONFLICT (session_id) DO UPDATE SET
@@ -637,14 +710,17 @@ def save_review(session_id: str, *, transcript: str, features: dict, coaching: d
                  coaching = excluded.coaching""",
             (session_id, _now(), transcript, Jsonb(features), Jsonb(coaching)),
         )
-        conn.execute("UPDATE sessions SET status = %s WHERE id = %s", ("reviewed", session_id))
+        await conn.execute(
+            "UPDATE sessions SET status = %s WHERE id = %s", ("reviewed", session_id)
+        )
 
 
-def get_review(session_id: str) -> dict | None:
-    with connect() as conn:
-        row = conn.execute(
+async def get_review(session_id: str) -> dict | None:
+    async with connect() as conn:
+        cur = await conn.execute(
             "SELECT * FROM reviews WHERE session_id = %s", (session_id,)
-        ).fetchone()
+        )
+        row = await cur.fetchone()
     if row is None:
         return None
     row["created_at"] = row["created_at"].isoformat()
@@ -680,15 +756,15 @@ def _weakest(scores: dict, criteria: dict[str, str]) -> str | None:
     return criteria[min(bands, key=lambda k: bands[k])]
 
 
-def dashboard_stats(tenant_id: str) -> dict:
+async def dashboard_stats(tenant_id: str) -> dict:
     """The whole-centre picture for the staff dashboard, in one pass.
 
     Pulls the tenant's most recent sessions (capped — a centre is hundreds of
     rows, not millions) and aggregates in Python: honest and simple. If a tenant
     ever outgrows the cap, the move is SQL GROUP BYs, not a bigger cap.
     """
-    with connect() as conn:
-        rows = conn.execute(
+    async with connect() as conn:
+        cur = await conn.execute(
             """SELECT s.id, s.mode, s.created_at, s.status, s.principal_id, s.candidate,
                       r.pathways, r.ielts, r.held AS r_held,
                       rv.session_id IS NOT NULL AS reviewed,
@@ -701,7 +777,8 @@ def dashboard_stats(tenant_id: str) -> dict:
                ORDER BY s.created_at DESC
                LIMIT 1000""",
             (tenant_id,),
-        ).fetchall()
+        )
+        rows = await cur.fetchall()
 
     now = _now()
     totals = {
@@ -792,7 +869,7 @@ def dashboard_stats(tenant_id: str) -> dict:
 # --- writing results ----------------------------------------------------------
 
 
-def save_writing_result(
+async def save_writing_result(
     *,
     session_id: str,
     prompt: str,
@@ -805,8 +882,8 @@ def save_writing_result(
     grader_model: str,
     prompt_version: str,
 ) -> None:
-    with connect() as conn:
-        conn.execute(
+    async with connect() as conn:
+        await conn.execute(
             """INSERT INTO writing_results (
                  session_id, created_at, prompt, essay, writing, feedback,
                  held, hold_reasons, rubric_version, grader_model, prompt_version
@@ -824,17 +901,18 @@ def save_writing_result(
                 held, Jsonb(hold_reasons), rubric_version, grader_model, prompt_version,
             ),
         )
-        conn.execute(
+        await conn.execute(
             "UPDATE sessions SET status = %s WHERE id = %s",
             ("held" if held else "released", session_id),
         )
 
 
-def get_writing_result(session_id: str) -> dict | None:
-    with connect() as conn:
-        row = conn.execute(
+async def get_writing_result(session_id: str) -> dict | None:
+    async with connect() as conn:
+        cur = await conn.execute(
             "SELECT * FROM writing_results WHERE session_id = %s", (session_id,)
-        ).fetchone()
+        )
+        row = await cur.fetchone()
     if row is None:
         return None
     row["created_at"] = row["created_at"].isoformat()

@@ -55,7 +55,7 @@ async def score_session(session_id: str) -> dict:
 
 
 async def _score_session(session_id: str) -> dict:
-    parts = storage.list_parts(session_id)
+    parts = await storage.list_parts(session_id)
     if not parts:
         raise ValueError(f"session {session_id} has no recorded parts")
 
@@ -77,7 +77,7 @@ async def _score_session(session_id: str) -> dict:
     # Spec §7: feedback is generated after scores are final and cannot alter them.
     advice = feedback.build(ielts_result)
 
-    storage.save_result(
+    await storage.save_result(
         session_id=session_id,
         evidence=evidence,
         pathways=pathways_result.model_dump(),
@@ -91,4 +91,4 @@ async def _score_session(session_id: str) -> dict:
         prompt_version=PROMPT_VERSION,
     )
 
-    return storage.get_result(session_id)
+    return await storage.get_result(session_id)
