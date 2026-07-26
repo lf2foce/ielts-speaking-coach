@@ -104,6 +104,7 @@ used for real placement.
 
 ## Deploying
 
-The API is plain HTTP with no ffmpeg, no Docker, and no local disk — records go to
-Neon, audio to a private Vercel Blob store — so web and API can share one Vercel
-project. See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+Two deploys: **`web/` → Vercel**, **`api/` → any `uvicorn` host** (Fly, Railway,
+Render, a VPS). The API is plain HTTP with no ffmpeg, no Docker, and no local disk
+— records go to Neon, audio to a private Vercel Blob store — so it has no special
+requirements. See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).

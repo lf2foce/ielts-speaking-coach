@@ -90,7 +90,33 @@ that lived half in the auth provider and half in the DB, disagreeing).
 The web and the iOS app both authenticate with Clerk (Clerk has SDKs for both),
 send the JWT in the `Authorization` header, and the API verifies it against
 Clerk's JWKS. That works cross-origin and cross-platform — no rewrite, no
-platform-specific path.
+platform-specific path. The API needs **no** Clerk secret for this — JWKS is
+public; only the web (Clerk's Next SDK) holds `CLERK_SECRET_KEY`.
+
+### Clerk Organizations is left OFF — and that's the decision, not an oversight
+
+Clerk offers **Organizations**: a built-in multi-tenancy primitive with orgs, org
+membership, org roles, and an org-switcher UI. It is tempting — tenancy "for
+free." We do **not** use it. Tenancy and roles live in our DB.
+
+The deciding factor is the one worry that makes people reach for it: *center roles
+will be complex.* That is the argument **against** Organizations, not for it:
+
+- **Its role model is generic and flat** (admin/member + a few custom roles). The
+  rules a centre actually needs — a teacher who sees only their assigned classes, a
+  manager who can release a held result but not touch a rubric, access scoped to a
+  class or a term — don't fit it. Force them in and you end up with authz half in
+  Clerk and half in the DB: exactly the `phenau_v3` scar this section opens with.
+- **The DB still carries tenancy regardless.** Every `sessions`/`results` row needs
+  `tenant_id` and every query still filters by it. Organizations wouldn't remove
+  that — it would add a *second* place tenancy lives, to be kept in sync.
+- **It couples tenancy to the auth vendor.** Swapping auth later would mean
+  migrating the whole tenant structure, not just the login.
+- **B2C doesn't fit.** Orgs are B2B; an iOS user in no org is the `NULL`-tenant
+  special case §2 exists to avoid. Our personal-tenant model covers B2B and B2C
+  uniformly.
+
+Clerk authenticates. Our DB owns tenancy and authorization. One line, held sharp.
 
 ---
 
@@ -164,11 +190,11 @@ same person.
 
 ---
 
-## 6. RBAC: flat, and scoped to the tenant
+## 6. RBAC: start flat, but leave a runway for complexity
 
-Keep roles **flat** (`student` / `teacher` / `manager` / `owner`), not a
-hierarchy — flat workspace-roles are what `phenau_v3`'s RBAC settled on after
-trying more. Each endpoint checks two things, always in this order:
+Roles are **flat** (`student` / `teacher` / `manager` / `owner`), not a hierarchy
+— flat workspace-roles are what `phenau_v3`'s RBAC settled on after trying more.
+Each endpoint checks two things, always in this order:
 
 1. **Tenant scope** — does the caller have a membership in the tenant that owns
    this data? (A teacher at centre A must not read centre B's review queue, even
@@ -178,6 +204,25 @@ trying more. Each endpoint checks two things, always in this order:
 2. **Role** — within that tenant, does their role allow this action? (Students
    read only their own sessions; teachers read the tenant's review queue;
    managers administer.)
+
+**Start flat, but own the model — because centre roles will get complex.** Ship
+Phase 1 with role *strings* and the two checks above; that's enough for
+student/teacher/manager. But the moment real rules arrive — a teacher scoped to
+their assigned classes, a manager who can release results but not edit rubrics,
+term-bound access — a flat string won't express them. Owning RBAC in the DB is
+precisely what gives room to grow into:
+
+- **role → permissions.** A `permissions` table (or a role→permission map) so a
+  check asks "does this membership have `results.release`?", not "is this person a
+  manager?". Roles become bundles of permissions, editable without code.
+- **resource-scoped access.** A teacher linked to specific classes/cohorts, so
+  "their students" is a join, not a role. This is the shape a generic auth-provider
+  role model (Clerk Organizations, §3) fundamentally cannot hold — and the reason
+  authorization lives here, not there.
+
+Don't build these in Phase 1. Build the flat version, and know the seam: because
+memberships and their roles are our rows, adding a permissions table later is a
+migration, not a re-architecture.
 
 The current open endpoints map onto this:
 

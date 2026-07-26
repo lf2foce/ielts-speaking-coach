@@ -62,29 +62,46 @@ run out under a serverless or multi-worker load.
 
 ---
 
-## Deploying: one Vercel project
+## Deploying: two deploys, kept simple
 
-Both the web app and the Python API can live in a single Vercel project — Next.js
-as the framework, the FastAPI app as a Python Function (Vercel's Python runtime is
-GA and supports ASGI/FastAPI). The web calls `/api/*`; a rewrite routes it to the
-Python function.
+The web app and the Python API deploy **separately** — and that's the deliberate
+choice, not a compromise.
 
-Set these environment variables in the Vercel project (never in the repo):
+- **`web/` → Vercel.** A normal Next.js app; Clerk login lives here. Set
+  `NEXT_PUBLIC_API_BASE` to the API's public URL.
+- **`api/` → any host that runs `uvicorn`.** Fly.io, Railway, Render, a VPS —
+  whatever. Now that the API is plain HTTP with no ffmpeg, no Docker, and no disk,
+  it has *no special requirements*. `uvicorn app.main:app --port $PORT` is the
+  whole story.
 
-- `GOOGLE_API_KEY`
-- `DATABASE_URL` — Neon, pooled
-- `BLOB_READ_WRITE_TOKEN` — the Blob store is auto-connected on Vercel, but set it
-  for local dev against the same store
-- `ALLOWED_ORIGINS` — the deployed web origin (or, in one project, same-origin, so
-  this can stay the localhost default; still set it if the API answers a different
-  host)
+Why separate rather than one Vercel project with the Python API as a Function:
 
-> **Not yet verified on Vercel.** The Python-runtime function entry (how Vercel
-> maps `/api/*` to `app.main:app`) is the one piece proven only at first deploy —
-> the storage stack itself (Neon + Blob + PyAV) is verified end-to-end locally. If
-> Vercel's Python function wiring fights you, the fallback is any container host
-> (Fly, Render, a VPS) running `uvicorn app.main:app` — the app is a normal ASGI
-> app and needs nothing special now that it has no ffmpeg and no disk.
+- **No folder restructure.** `web/` and `api/` stay independent siblings.
+- **No unverified Vercel Python-function entry** — the one piece that was only
+  provable at first deploy. Running `uvicorn` on a container host is boring and
+  known.
+- **Python can grow past serverless.** If phone practice or group classes land
+  (see `api/app/_parked_pipecat/README.md`), those need a long-lived server, not a
+  function — and the API is already on one. No migration when that day comes.
+
+The cost is small: two dashboards, and CORS (the API must allow the web origin —
+already env-driven). Clerk's JWT travels in the `Authorization` header, so
+cross-origin between the two deploys is fine.
+
+Environment variables:
+
+| Where | Variable | |
+|---|---|---|
+| Vercel (web) | `NEXT_PUBLIC_API_BASE` | the API's public URL |
+| Vercel (web) | `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | public by design |
+| Vercel (web) | `CLERK_SECRET_KEY` | server-only |
+| API host | `GOOGLE_API_KEY` | |
+| API host | `DATABASE_URL` | Neon, **pooled** |
+| API host | `BLOB_READ_WRITE_TOKEN` | the private Blob store |
+| API host | `ALLOWED_ORIGINS` | the deployed Vercel origin |
+
+The API verifies Clerk's JWT statelessly against Clerk's public JWKS, so it needs
+**no** Clerk secret — only the web side does.
 
 ### Health check
 
