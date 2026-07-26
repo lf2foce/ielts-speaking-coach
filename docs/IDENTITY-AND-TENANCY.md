@@ -1,13 +1,14 @@
 # Identity & tenancy
 
-**Status: Phase 1 built (student flow), the rest deferred.** Clerk login + guest
-accounts are live; the three tables (`principals`, `tenants`, `memberships`), the
+**Status: Phase 1 built — all three views live; hardening deferred.** Clerk login
++ guest accounts, the three tables (`principals`, `tenants`, `memberships`), the
 `tenant_id`/`principal_id` stamps on `sessions`, JWKS JWT verification, guest→account
-claim, and the endpoint auth checks are all in. What is **not** yet built: the
-teacher/manager views, personal-tenant-per-user (one default centre tenant for
-now), and DB-level `uuid`/FK/`NOT NULL` hardening (the columns are `text`, app-
-enforced — see the note in §4). What actually shipped, and the two deliberate
-departures from the design below, are recorded in **§10**.
+claim, and the endpoint auth checks are all in — as are the **student**, **teacher**
+(tenant review queue + release), and **manager** (assign roles) views. What is
+**not** yet built: personal-tenant-per-user (one default centre tenant for now),
+DB-level `uuid`/FK/`NOT NULL` hardening (the columns are `text`, app-enforced — see
+§4), and a second centre. What actually shipped, and the deliberate departures from
+the design below, are recorded in **§10**.
 
 This document is the model designed once, up front — because identity is the thing
 that rots quietly if the seams go in wrong, and it is agonising to retrofit once
@@ -286,12 +287,12 @@ is a row, not a migration.
 3. ✅ **Clerk** on web (login) and the API (JWKS JWT verification), and
    `create_session` stamping `principal_id` / `tenant_id` — done, plus a guest
    path the original design didn't consider (§10).
-4. ◐ **Endpoint auth checks** — done for the student flow (identity required,
-   owner-only reads, `/voice-token` gated + rate-limited). Role-scoped
-   teacher/manager checks are next.
-5. ◐ **The three views** — student (own history) done. Teacher (tenant review
-   queue) is the next build; manager (tenant admin) deferred until the centre
-   scope is decided.
+4. ✅ **Endpoint auth checks** — done: identity required, owner-only reads,
+   `/voice-token` gated + rate-limited, and role-scoped teacher/manager checks
+   (`require_teacher` / `require_manager`).
+5. ✅ **The three views** — all live. Student (own history), teacher (tenant
+   review queue + release a held result), manager (list members, assign roles).
+   The first manager is seeded by hand; from there roles are assigned in-app.
 6. ⬜ **Later:** second centre, iOS, personal tenants for B2C, RLS, a real
    migration tool.
 
@@ -323,6 +324,20 @@ tool — exactly the point §4 anticipated.
 (guest or signed-in) belongs to a single fixed `centre` tenant. Personal-tenant-
 per-user (§2) is deferred; the `kind` column exists so it's a row later, not a
 migration.
+
+**Addition — a display `email` on `principals`.** §5 keeps identity to
+`clerk_user_id`, and graders still see none of it. But a manager picking who to
+promote can't read opaque `user_…` ids, so `principals` gained an `email` — a
+label captured at sign-in (the token's `email` claim if the instance sets one, else
+an `X-User-Email` header from the client). It is display metadata, never identity
+and never in a grader prompt.
+
+**Bootstrapping roles.** New sign-ins default to `student`. The first `manager` is
+set by hand (one SQL update); from there a manager assigns `teacher`/`manager` in
+the `/manage` view. A manager can't change their *own* role (no self-lockout, and a
+sole manager can't strand the tenant). The manager-editable roles are flat
+(`student`/`teacher`/`manager`); the permissions runway in §6 is still the plan for
+when centre rules get real.
 
 The seams that were expensive-later and cheap-now all went in: the three tables,
 the two stamped columns, tenant-scoped reads, and the personal-tenant `kind`. The

@@ -59,7 +59,9 @@ class _ClerkVerifier:
             self._client = PyJWKClient(f"{CLERK_ISSUER}/.well-known/jwks.json")
         return self._client
 
-    def clerk_user_id(self, token: str) -> str:
+    def verify(self, token: str) -> dict:
+        """Return the token's validated claims (its `sub` is the Clerk user id).
+        Raises on any verification failure."""
         signing_key = self._jwks().get_signing_key_from_jwt(token)
         claims = jwt.decode(
             token,
@@ -74,7 +76,7 @@ class _ClerkVerifier:
         azp = claims.get("azp")
         if CLERK_AUTHORIZED_PARTIES and azp not in CLERK_AUTHORIZED_PARTIES:
             raise jwt.InvalidTokenError(f"azp {azp!r} is not an authorized party")
-        return claims["sub"]
+        return claims
 
 
 _verifier = _ClerkVerifier()
@@ -89,16 +91,21 @@ def _bearer_token(authorization: str | None) -> str | None:
 def resolve_identity(
     authorization: Annotated[str | None, Header()] = None,
     x_guest_id: Annotated[str | None, Header(alias="X-Guest-Id")] = None,
+    x_user_email: Annotated[str | None, Header(alias="X-User-Email")] = None,
 ) -> Identity | None:
     """The base dependency: resolve the caller to an Identity, or None if anonymous."""
     token = _bearer_token(authorization)
     if token and CLERK_ISSUER:
         try:
-            clerk_user_id = _verifier.clerk_user_id(token)
+            claims = _verifier.verify(token)
         except Exception as exc:  # noqa: BLE001 — any verify failure means "not signed in"
             logger.info("Rejected a bearer token, treating caller as anonymous: %s", exc)
         else:
-            principal_id = storage.find_or_create_principal(clerk_user_id)
+            # Email is a display label for the manager screen — prefer the token's
+            # own claim (authoritative, if the instance is configured to include it),
+            # else the client-sent header. Identity is `sub`, never the email.
+            email = claims.get("email") or x_user_email
+            principal_id = storage.find_or_create_principal(claims["sub"], email)
             storage.ensure_membership(principal_id, storage.DEFAULT_TENANT_ID, "student")
             return Identity(principal_id, storage.DEFAULT_TENANT_ID, is_guest=False)
 
@@ -141,8 +148,19 @@ def require_teacher(
     return identity
 
 
+def require_manager(
+    identity: Annotated[Identity, Depends(require_signed_in)],
+) -> Identity:
+    """Manages the tenant's members and roles — 'manager' or 'owner' only."""
+    role = storage.membership_role(identity.principal_id, identity.tenant_id)
+    if role not in ("manager", "owner"):
+        raise HTTPException(403, "Manager access only.")
+    return identity
+
+
 # Annotated aliases the routes read as parameter types (mirrors main.py's style).
 OptionalIdentity = Annotated[Identity | None, Depends(resolve_identity)]
 RequiredIdentity = Annotated[Identity, Depends(identity_required)]
 SignedInIdentity = Annotated[Identity, Depends(require_signed_in)]
 TeacherIdentity = Annotated[Identity, Depends(require_teacher)]
+ManagerIdentity = Annotated[Identity, Depends(require_manager)]

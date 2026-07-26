@@ -270,7 +270,15 @@ export default function ReviewPage() {
           )}
         </div>
 
-        <div className="mt-4 pt-2">
+        <div className="mt-4 flex flex-col gap-2 pt-2">
+          {/* Self-gating: a plain teacher who taps this is told they aren't a
+              manager, so it's safe to show to every reviewer. */}
+          <Link
+            href="/manage"
+            className="text-center text-xs font-semibold text-total-gray underline-offset-2 hover:underline"
+          >
+            Manage team
+          </Link>
           <Link
             href="/"
             className="block rounded-xl border border-total-navy/20 px-4 py-3 text-center text-sm font-semibold text-total-navy transition hover:bg-total-navy/5"

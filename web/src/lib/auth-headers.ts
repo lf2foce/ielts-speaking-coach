@@ -1,12 +1,13 @@
 "use client";
 
 import { useCallback } from "react";
-import { useAuth } from "@clerk/nextjs";
+import { useAuth, useUser } from "@clerk/nextjs";
 import { getGuestId } from "@/lib/principal";
 
 /** The headers that identify the caller to the API:
  *
- * - signed in → `Authorization: Bearer <clerk token>`
+ * - signed in → `Authorization: Bearer <clerk token>` (+ `X-User-Email`, a display
+ *   label for the manager screen — never identity, which is the token's `sub`)
  * - guest     → `X-Guest-Id: guest_<uuid>`
  *
  * Returned as an async getter, not a value, because the Clerk session token is
@@ -15,11 +16,17 @@ import { getGuestId } from "@/lib/principal";
  */
 export function useAuthHeaders(): () => Promise<Record<string, string>> {
   const { isSignedIn, getToken } = useAuth();
+  const { user } = useUser();
   return useCallback(async (): Promise<Record<string, string>> => {
     if (isSignedIn) {
       const token = await getToken();
-      if (token) return { Authorization: `Bearer ${token}` };
+      if (token) {
+        const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+        const email = user?.primaryEmailAddress?.emailAddress;
+        if (email) headers["X-User-Email"] = email;
+        return headers;
+      }
     }
     return { "X-Guest-Id": getGuestId() };
-  }, [isSignedIn, getToken]);
+  }, [isSignedIn, getToken, user]);
 }

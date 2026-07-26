@@ -161,6 +161,43 @@ export async function releaseResult(sessionId: string, auth: AuthHeaders): Promi
   if (!res.ok) throw new Error(`Couldn't release that result (${res.status})`);
 }
 
+// --- manager: members & roles ------------------------------------------------
+
+export type MemberRole = "student" | "teacher" | "manager" | "owner";
+
+export interface Member {
+  principal_id: string;
+  email: string | null;
+  clerk_user_id: string;
+  role: MemberRole;
+}
+
+/** Thrown when the caller isn't a manager, so the manage page can say so. */
+export class NotAManagerError extends Error {}
+
+export async function fetchMembers(auth: AuthHeaders): Promise<Member[]> {
+  const res = await fetch(`${API_BASE}/members`, { headers: auth });
+  if (res.status === 403) throw new NotAManagerError("Manager access only.");
+  if (!res.ok) throw new Error(`Couldn't load members (${res.status})`);
+  return res.json();
+}
+
+export async function setMemberRole(
+  principalId: string,
+  role: MemberRole,
+  auth: AuthHeaders
+): Promise<void> {
+  const res = await fetch(`${API_BASE}/members/${principalId}/role`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...auth },
+    body: JSON.stringify({ role }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.detail ?? `Couldn't change that role (${res.status})`);
+  }
+}
+
 /** Reviewing means transcribing the whole conversation, measuring it and
  * listening to it again — tens of seconds — but never unbounded. */
 const REVIEW_TIMEOUT_MS = 5 * 60 * 1000;

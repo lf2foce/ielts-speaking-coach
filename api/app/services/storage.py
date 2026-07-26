@@ -114,6 +114,10 @@ CREATE TABLE IF NOT EXISTS results (
 CREATE TABLE IF NOT EXISTS principals (
     id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     clerk_user_id text UNIQUE NOT NULL,   -- the durable bridge to Clerk (its `sub`)
+    -- A display label so a manager can tell members apart — clerk_user_id is
+    -- opaque. NOT identity (that's clerk_user_id) and never shown to graders;
+    -- captured from the token/header at sign-in. Nullable until first seen.
+    email         text,
     created_at    timestamptz NOT NULL DEFAULT now()
 );
 
@@ -153,6 +157,7 @@ def init() -> None:
         # index comes after, so it never references a column that isn't there yet.
         conn.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS principal_id text")
         conn.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS tenant_id text")
+        conn.execute("ALTER TABLE principals ADD COLUMN IF NOT EXISTS email text")
         # The one centre every session belongs to for now. Fixed id → idempotent.
         conn.execute(
             """INSERT INTO tenants (id, kind, name, created_at)
@@ -267,22 +272,23 @@ def session_identity(session_id: str) -> dict | None:
 # --- identity: principals, memberships, claim ---------------------------------
 
 
-def find_or_create_principal(clerk_user_id: str) -> str:
-    """The principal id for a Clerk user, creating the row on first sight.
+def find_or_create_principal(clerk_user_id: str, email: str | None = None) -> str:
+    """The principal id for a Clerk user, creating the row on first sight and
+    refreshing its display email when one is supplied.
 
-    The ON CONFLICT ... DO UPDATE (a no-op write) rather than DO NOTHING is
-    deliberate: DO NOTHING skips the row on conflict and RETURNING gives nothing,
-    so the no-op update is what lets one statement both insert-or-find and return
-    the id every time.
+    ON CONFLICT ... DO UPDATE (rather than DO NOTHING) both keeps the email current
+    AND lets the one statement RETURN the id every time — DO NOTHING skips the row
+    on conflict, so RETURNING would give nothing for an existing user. COALESCE
+    keeps a previously-stored email if this sign-in didn't carry one.
     """
     with connect() as conn:
         row = conn.execute(
-            """INSERT INTO principals (clerk_user_id, created_at)
-               VALUES (%s, now())
+            """INSERT INTO principals (clerk_user_id, email, created_at)
+               VALUES (%s, %s, now())
                ON CONFLICT (clerk_user_id)
-                 DO UPDATE SET clerk_user_id = excluded.clerk_user_id
+                 DO UPDATE SET email = COALESCE(excluded.email, principals.email)
                RETURNING id""",
-            (clerk_user_id,),
+            (clerk_user_id, email),
         ).fetchone()
     return str(row["id"])
 
@@ -309,6 +315,39 @@ def membership_role(principal_id: str, tenant_id: str) -> str | None:
             (principal_id, tenant_id),
         ).fetchone()
     return row["role"] if row else None
+
+
+def list_members(tenant_id: str) -> list[dict]:
+    """Everyone with a membership in a tenant, for the manager screen. Identified
+    by email (a display label); clerk_user_id is the real, opaque identity."""
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT p.id, p.email, p.clerk_user_id, m.role
+               FROM memberships m JOIN principals p ON p.id = m.principal_id
+               WHERE m.tenant_id = %s
+               ORDER BY m.role, p.email NULLS LAST, p.created_at""",
+            (tenant_id,),
+        ).fetchall()
+    return [
+        {
+            "principal_id": str(row["id"]),
+            "email": row["email"],
+            "clerk_user_id": row["clerk_user_id"],
+            "role": row["role"],
+        }
+        for row in rows
+    ]
+
+
+def set_member_role(principal_id: str, tenant_id: str, role: str) -> bool:
+    """Change a member's role within a tenant. Returns False if that person has no
+    membership in this tenant (so a manager can't touch another centre's member)."""
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE memberships SET role = %s WHERE principal_id = %s AND tenant_id = %s",
+            (role, principal_id, tenant_id),
+        )
+        return cur.rowcount > 0
 
 
 def claim_guest_sessions(guest_id: str, principal_id: str, tenant_id: str) -> int:

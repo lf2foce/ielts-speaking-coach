@@ -39,6 +39,7 @@ from app.services import gemini, pipeline, rate_limit, storage
 from app.services import voice_token as voice_token_service
 from app.services.identity import (
     Identity,
+    ManagerIdentity,
     RequiredIdentity,
     SignedInIdentity,
     TeacherIdentity,
@@ -141,6 +142,15 @@ class SessionOut(BaseModel):
 
 class ClaimIn(BaseModel):
     guest_id: str
+
+
+class RoleIn(BaseModel):
+    role: str
+
+
+# Roles a manager may assign. 'owner' is the personal-tenant self-role and isn't
+# handed out here; a centre tops out at 'manager'.
+ASSIGNABLE_ROLES = ("student", "teacher", "manager")
 
 
 @app.post("/sessions", response_model=SessionOut)
@@ -383,3 +393,25 @@ def release(session_id: str, identity: TeacherIdentity) -> dict:
     if not storage.release_result(session_id):
         raise HTTPException(404, "No held result to release.")
     return {"released": True}
+
+
+@app.get("/members")
+def members(identity: ManagerIdentity) -> list[dict]:
+    """The tenant's members and their roles, for the manager screen."""
+    return storage.list_members(identity.tenant_id)
+
+
+@app.post("/members/{principal_id}/role")
+def set_member_role(principal_id: str, body: RoleIn, identity: ManagerIdentity) -> dict:
+    """Change a member's role within the manager's tenant.
+
+    A manager can't change their OWN role here — that both prevents self-lockout
+    and stops a sole manager demoting themselves with no one left to manage.
+    """
+    if body.role not in ASSIGNABLE_ROLES:
+        raise HTTPException(400, f"Role must be one of {', '.join(ASSIGNABLE_ROLES)}.")
+    if principal_id == identity.principal_id:
+        raise HTTPException(403, "You can't change your own role.")
+    if not storage.set_member_role(principal_id, identity.tenant_id, body.role):
+        raise HTTPException(404, "No such member in your centre.")
+    return {"principal_id": principal_id, "role": body.role}
