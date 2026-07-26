@@ -1,0 +1,53 @@
+{
+  "expo": {
+    "name": "TOTAL Speaking",
+    "slug": "total-speaking",
+    "scheme": "totalspeaking",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "backgroundColor": "#F4F4F2",
+    "newArchEnabled": true,
+    "ios": {
+      "bundleIdentifier": "com.total.speaking",
+      "supportsTablet": true,
+      "infoPlist": {
+        "CFBundleDisplayName": "TOTAL Speaking",
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "package": "com.total.speaking",
+      "permissions": ["android.permission.RECORD_AUDIO"],
+      "softwareKeyboardLayoutMode": "resize",
+      "adaptiveIcon": {
+        "backgroundColor": "#003399"
+      }
+    },
+    "plugins": [
+      "@clerk/expo",
+      "expo-secure-store",
+      "expo-web-browser",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "TOTAL Speaking needs your microphone to record your answers and to hold the live conversation parts of the test.",
+          "enableBackgroundPlayback": false,
+          "enableBackgroundRecording": false
+        }
+      ],
+      [
+        "react-native-audio-api",
+        {
+          "iosMicrophonePermission": "TOTAL Speaking needs your microphone to record your answers and to hold the live conversation parts of the test.",
+          "iosBackgroundMode": false,
+          "androidForegroundService": false,
+          "androidPermissions": ["android.permission.RECORD_AUDIO"]
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": false
+    }
+  }
+}

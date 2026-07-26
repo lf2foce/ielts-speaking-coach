@@ -1,0 +1,54 @@
+{
+  "warmupQuestions": [
+    "What's your name, and how old are you?",
+    "What grade are you in, and what school do you go to?"
+  ],
+  "icebreakerSets": [
+    [
+      "What's your favourite way to relax after a long day?",
+      "Do you prefer mornings or evenings? Why?",
+      "What's a food you could eat every day?",
+      "How do you usually get to school?"
+    ],
+    [
+      "What do you like to do on weekends?",
+      "Who do you spend most of your free time with?",
+      "What's your favourite season of the year?",
+      "Do you prefer reading or watching movies?"
+    ],
+    [
+      "What's a hobby you'd like to try?",
+      "Do you prefer studying alone or with friends?",
+      "What's your favourite subject at school?",
+      "How do you usually spend your evenings?"
+    ]
+  ],
+  "surpriseMePrompts": [
+    "I have a secret talent that surprises everyone who finds out about it.",
+    "I once did something that none of my friends expected from me."
+  ],
+  "cardTopics": [
+    { "label": "Summer vs. Winter", "prompt": "Summer versus winter — which do you prefer, and why?" },
+    { "label": "Home vs. Going Out", "prompt": "Staying home versus going out — which do you prefer, and why?" },
+    { "label": "Games vs. Social Media", "prompt": "Video games versus social media — which do you prefer, and why?" },
+    { "label": "E-Sports vs. Real Sports", "prompt": "E-sports versus real sports — which do you prefer, and why?" }
+  ],
+  "discussionTopic": {
+    "label": "Study Abroad & Global Opportunities",
+    "questions": [
+      "Do you think about studying or working abroad someday? Why or why not?",
+      "What do you think are the benefits of studying in another country?",
+      "What would you miss most about home if you moved abroad?"
+    ]
+  },
+  "luckyDrawCards": [
+    { "label": "A Goal You Have for the Next Five Years", "bullets": ["what & why it matters", "steps you'll take", "what might get in the way"] },
+    { "label": "A Skill You'd Like to Learn", "bullets": ["what it is", "why you want to learn it", "how you'd go about learning it"] },
+    { "label": "A Person Who Has Influenced You", "bullets": ["who they are", "how you know them", "how they've influenced you"] },
+    { "label": "A Change You'd Like to See in Your City", "bullets": ["what the change is", "why it's needed", "how it would help people"] },
+    { "label": "A Piece of Advice You'd Give Your Younger Self", "bullets": ["what the advice is", "why you'd give it", "what difference it would make"] },
+    { "label": "A Tradition You Value", "bullets": ["what it is", "why it matters to you", "how you keep it going"] },
+    { "label": "A Technology You Couldn't Live Without", "bullets": ["what it is", "how you use it", "how life would differ without it"] },
+    { "label": "A Place You'd Like to Visit", "bullets": ["where it is", "why you want to go", "what you'd do there"] }
+  ]
+}
