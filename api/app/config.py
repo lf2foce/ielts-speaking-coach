@@ -41,6 +41,9 @@ LIVE_VOICE = os.getenv("LIVE_VOICE", "Kore")
 RUBRIC_VERSION = "placeholder-0.1"  # bump when real rubric texts land
 MAPPING_TABLE_VERSION = "natgeo-correlation-1.0"
 PROMPT_VERSION = "2026-07-12.1"
+# Writing grades against the IELTS Writing public descriptors (ielts_writing_descriptors.md).
+# 'public-0.1' = the reproduced public version pending a word-for-word check.
+WRITING_RUBRIC_VERSION = "public-0.1"
 
 # Durable storage (Phase 1). Both come from the environment; without them the app
 # has nowhere to put a recording or a score. DATABASE_URL must be Neon's *pooled*

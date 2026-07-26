@@ -75,3 +75,15 @@ class IeltsResult(BaseModel):
     grammatical_range_accuracy: CriterionScore
     pronunciation: CriterionScore
     overall_band: float = Field(description="Mean of the four criteria, to the nearest half band")
+
+
+class WritingResult(BaseModel):
+    """A writing submission graded against the IELTS Writing Task 2 descriptors,
+    0-9 per criterion. Reuses CriterionScore/Evidence — same ≥2-cited-indicators
+    contract — with the four writing criteria in place of the speaking ones."""
+
+    task_response: CriterionScore
+    coherence_cohesion: CriterionScore
+    lexical_resource: CriterionScore
+    grammatical_range_accuracy: CriterionScore
+    overall_band: float = Field(description="Mean of the four criteria, to the nearest half band")

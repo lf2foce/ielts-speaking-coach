@@ -85,7 +85,7 @@ export async function createPracticeSession(auth: AuthHeaders): Promise<string> 
 
 export interface HistoryItem {
   session_id: string;
-  mode: "placement" | "practice";
+  mode: "placement" | "practice" | "writing";
   created_at: string;
   status: string;
   result?: {
@@ -95,6 +95,7 @@ export interface HistoryItem {
     held: boolean;
   };
   review?: { summary: string };
+  writing?: { overall_band: number; held: boolean };
 }
 
 export async function fetchHistory(auth: AuthHeaders): Promise<HistoryItem[]> {
@@ -186,6 +187,67 @@ export async function fetchPartAudio(
   });
   if (!res.ok) throw new Error(`Couldn't load that recording (${res.status})`);
   return URL.createObjectURL(await res.blob());
+}
+
+// --- writing assessment ------------------------------------------------------
+
+export interface WritingResult {
+  session_id: string;
+  writing: {
+    task_response: CriterionScore;
+    coherence_cohesion: CriterionScore;
+    lexical_resource: CriterionScore;
+    grammatical_range_accuracy: CriterionScore;
+    overall_band: number;
+  };
+  feedback: {
+    strongest: string;
+    priorities: { criterion: string; band: number; advice: string[] }[];
+  };
+  held: boolean;
+  hold_reasons: string[];
+}
+
+/** Grading transcribes nothing but still runs a grader over the essay — tens of
+ * seconds — so it's bounded, like scoring and review. */
+const WRITING_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** Upload an essay (docx/pdf/txt) with its prompt and get an IELTS Writing band. */
+export async function submitWriting(
+  prompt: string,
+  file: File,
+  auth: AuthHeaders
+): Promise<WritingResult> {
+  const form = new FormData();
+  form.append("prompt", prompt);
+  form.append("file", file, file.name);
+
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}/writing/submissions`, {
+      method: "POST",
+      headers: auth, // no Content-Type — fetch sets the multipart boundary itself
+      body: form,
+      signal: AbortSignal.timeout(WRITING_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "TimeoutError") {
+      throw new Error("Grading is taking longer than expected. Please try again.");
+    }
+    throw new Error("We couldn't reach the grading service.");
+  }
+
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.detail ?? `Grading failed (${res.status}).`);
+  }
+  return res.json();
+}
+
+export async function getWriting(sessionId: string, auth: AuthHeaders): Promise<WritingResult> {
+  const res = await fetch(`${API_BASE}/writing/${sessionId}`, { headers: auth });
+  if (!res.ok) throw new Error(`Couldn't load that writing result (${res.status})`);
+  return res.json();
 }
 
 // --- manager: members & roles ------------------------------------------------

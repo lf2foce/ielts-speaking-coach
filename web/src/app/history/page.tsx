@@ -6,13 +6,16 @@ import { useAuth } from "@clerk/nextjs";
 import { Logo, PrimaryButton, Shell } from "@/components/total/shell";
 import { ResultStep } from "@/components/test-steps/result-step";
 import { PracticeReviewView } from "@/components/practice/practice-review";
+import { WritingResultView } from "@/components/writing/writing-result";
 import {
   fetchHistory,
   getResult,
   getReview,
+  getWriting,
   type HistoryItem,
   type PracticeReview,
   type ScoreResult,
+  type WritingResult,
 } from "@/lib/api";
 import { useAuthHeaders } from "@/lib/auth-headers";
 
@@ -21,6 +24,7 @@ type View =
   | { kind: "loading-detail" }
   | { kind: "placement"; result: ScoreResult }
   | { kind: "practice"; review: PracticeReview }
+  | { kind: "writing"; result: WritingResult }
   | { kind: "error"; message: string };
 
 function formatDate(iso: string): string {
@@ -34,8 +38,14 @@ function formatDate(iso: string): string {
   });
 }
 
+const MODE_LABEL: Record<HistoryItem["mode"], string> = {
+  placement: "Placement test",
+  practice: "Practice",
+  writing: "Writing",
+};
+
 function HistoryRow({ item, onOpen }: { item: HistoryItem; onOpen: () => void }) {
-  const scored = item.result || item.review;
+  const scored = item.result || item.review || item.writing;
   return (
     <button
       type="button"
@@ -45,10 +55,24 @@ function HistoryRow({ item, onOpen }: { item: HistoryItem; onOpen: () => void })
     >
       <div className="flex items-center justify-between">
         <span className="text-xs font-bold uppercase tracking-wide text-total-gray">
-          {item.mode === "placement" ? "Placement test" : "Practice"}
+          {MODE_LABEL[item.mode]}
         </span>
         <span className="text-xs text-total-gray">{formatDate(item.created_at)}</span>
       </div>
+
+      {item.writing && (
+        <div className="mt-1 flex items-center gap-2">
+          <span className="text-sm font-bold text-total-navy-dark">
+            Band {item.writing.overall_band}
+          </span>
+          <span className="text-xs text-total-gray">IELTS Writing</span>
+          {item.writing.held && (
+            <span className="rounded-full bg-total-gold/15 px-2 py-0.5 text-[10px] font-semibold text-total-navy-dark">
+              indicative
+            </span>
+          )}
+        </div>
+      )}
 
       {item.result && (
         <div className="mt-1 flex items-center gap-2">
@@ -105,6 +129,8 @@ export default function HistoryPage() {
       const headers = await getAuthHeaders();
       if (item.mode === "placement") {
         setView({ kind: "placement", result: await getResult(item.session_id, headers) });
+      } else if (item.mode === "writing") {
+        setView({ kind: "writing", result: await getWriting(item.session_id, headers) });
       } else {
         setView({ kind: "practice", review: await getReview(item.session_id, headers) });
       }
@@ -126,6 +152,13 @@ export default function HistoryPage() {
     return (
       <Shell>
         <PracticeReviewView review={view.review} error={null} onDone={backToList} />
+      </Shell>
+    );
+  }
+  if (view.kind === "writing") {
+    return (
+      <Shell>
+        <WritingResultView result={view.result} error={null} onDone={backToList} />
       </Shell>
     );
   }

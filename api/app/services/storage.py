@@ -105,6 +105,24 @@ CREATE TABLE IF NOT EXISTS results (
     hold_reasons          jsonb NOT NULL
 );
 
+-- A writing submission graded against IELTS Writing. A separate table from
+-- `results` for the same reason `reviews` is: a different assessment with
+-- different criteria — four writing bands, no Pathways, no audio. The essay text
+-- is the graded artifact (kept for teacher review); the original file is not stored.
+CREATE TABLE IF NOT EXISTS writing_results (
+    session_id     text PRIMARY KEY,
+    created_at     timestamptz NOT NULL,
+    prompt         text NOT NULL,   -- the task the candidate set themselves
+    essay          text NOT NULL,   -- the extracted essay text
+    writing        jsonb NOT NULL,  -- the four criteria + overall_band
+    feedback       jsonb NOT NULL,
+    held           boolean NOT NULL,
+    hold_reasons   jsonb NOT NULL,
+    rubric_version text NOT NULL,
+    grader_model   text NOT NULL,
+    prompt_version text NOT NULL
+);
+
 -- Identity & tenancy (IDENTITY doc §4). The cardinal split: a principal is WHO
 -- you are (one per human, global); a membership is WHAT you may do in a tenant.
 -- Never merged — that is phenau_v3's hardest-won lesson.
@@ -222,11 +240,13 @@ def list_history(principal_id: str, tenant_id: str) -> list[dict]:
     with connect() as conn:
         rows = conn.execute(
             """SELECT s.id, s.mode, s.created_at, s.status,
-                      r.pathways, r.ielts, r.held,
-                      rv.coaching
+                      r.pathways, r.ielts, r.held AS r_held,
+                      rv.coaching,
+                      w.writing AS w_writing, w.held AS w_held
                FROM sessions s
                LEFT JOIN results r ON r.session_id = s.id
                LEFT JOIN reviews rv ON rv.session_id = s.id
+               LEFT JOIN writing_results w ON w.session_id = s.id
                WHERE s.principal_id = %s AND s.tenant_id = %s
                ORDER BY s.created_at DESC""",
             (principal_id, tenant_id),
@@ -245,10 +265,15 @@ def list_history(principal_id: str, tenant_id: str) -> list[dict]:
                 "pathways_total": row["pathways"].get("total"),
                 "pathways_level": row["pathways"].get("level"),
                 "ielts_band": (row["ielts"] or {}).get("overall_band"),
-                "held": row["held"],
+                "held": row["r_held"],
             }
         if row["coaching"]:  # a reviewed practice
             item["review"] = {"summary": row["coaching"].get("summary")}
+        if row["w_writing"]:  # a graded writing submission
+            item["writing"] = {
+                "overall_band": row["w_writing"].get("overall_band"),
+                "held": row["w_held"],
+            }
         history.append(item)
     return history
 
@@ -619,6 +644,58 @@ def get_review(session_id: str) -> dict | None:
     with connect() as conn:
         row = conn.execute(
             "SELECT * FROM reviews WHERE session_id = %s", (session_id,)
+        ).fetchone()
+    if row is None:
+        return None
+    row["created_at"] = row["created_at"].isoformat()
+    return row
+
+
+# --- writing results ----------------------------------------------------------
+
+
+def save_writing_result(
+    *,
+    session_id: str,
+    prompt: str,
+    essay: str,
+    writing: dict,
+    feedback: dict,
+    held: bool,
+    hold_reasons: list[str],
+    rubric_version: str,
+    grader_model: str,
+    prompt_version: str,
+) -> None:
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO writing_results (
+                 session_id, created_at, prompt, essay, writing, feedback,
+                 held, hold_reasons, rubric_version, grader_model, prompt_version
+               ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (session_id) DO UPDATE SET
+                 created_at = excluded.created_at,
+                 prompt = excluded.prompt,
+                 essay = excluded.essay,
+                 writing = excluded.writing,
+                 feedback = excluded.feedback,
+                 held = excluded.held,
+                 hold_reasons = excluded.hold_reasons""",
+            (
+                session_id, _now(), prompt, essay, Jsonb(writing), Jsonb(feedback),
+                held, Jsonb(hold_reasons), rubric_version, grader_model, prompt_version,
+            ),
+        )
+        conn.execute(
+            "UPDATE sessions SET status = %s WHERE id = %s",
+            ("held" if held else "released", session_id),
+        )
+
+
+def get_writing_result(session_id: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM writing_results WHERE session_id = %s", (session_id,)
         ).fetchone()
     if row is None:
         return None

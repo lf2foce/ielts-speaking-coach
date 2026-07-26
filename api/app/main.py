@@ -35,7 +35,7 @@ from app.config import (
     SCORING_TIMEOUT_SECONDS,
 )
 from app.services import coaching as coaching_service
-from app.services import gemini, pipeline, rate_limit, storage
+from app.services import document_text, gemini, pipeline, rate_limit, storage, writing_pipeline
 from app.services import voice_token as voice_token_service
 from app.services.identity import (
     Identity,
@@ -312,6 +312,65 @@ def get_practice_review(session_id: str, identity: RequiredIdentity) -> dict:
     if review is None:
         raise HTTPException(404, "No review for this session yet")
     return review
+
+
+@app.post("/writing/submissions")
+async def submit_writing(
+    identity: RequiredIdentity,
+    prompt: str = Form(...),
+    file: UploadFile = File(...),
+) -> dict:
+    """Grade an uploaded essay against IELTS Writing. Creates a mode='writing'
+    session stamped with the caller, extracts the text, grades it against the
+    candidate's own prompt, and stores the result — one long call, like a review.
+    """
+    data = await file.read()
+    try:
+        essay = document_text.extract_text(file.filename or "", data)
+    except (document_text.UnsupportedDocument, document_text.NoExtractableText) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    session_id = uuid.uuid4().hex
+    storage.create_session(
+        session_id,
+        {},
+        mode="writing",
+        principal_id=identity.principal_id,
+        tenant_id=identity.tenant_id,
+    )
+    try:
+        async with asyncio.timeout(SCORING_TIMEOUT_SECONDS):
+            result = await writing_pipeline.grade_submission(prompt, essay)
+    except TimeoutError as exc:
+        raise HTTPException(504, "Grading took too long. Your essay is saved.") from exc
+    except Exception as exc:
+        logger.exception("Writing grade failed for session %s", session_id)
+        raise HTTPException(502, "We couldn't grade this writing.") from exc
+
+    storage.save_writing_result(
+        session_id=session_id,
+        prompt=prompt,
+        essay=essay,
+        writing=result["writing"],
+        feedback=result["feedback"],
+        held=result["held"],
+        hold_reasons=result["hold_reasons"],
+        rubric_version=result["rubric_version"],
+        grader_model=result["grader_model"],
+        prompt_version=result["prompt_version"],
+    )
+    return {"session_id": session_id, **result}
+
+
+@app.get("/writing/{session_id}")
+def get_writing(session_id: str, identity: RequiredIdentity) -> dict:
+    """A stored writing result — for history detail, and a teacher reading a held
+    essay. Owner, or a teacher of the session's tenant."""
+    _require_can_read(session_id, identity)
+    result = storage.get_writing_result(session_id)
+    if result is None:
+        raise HTTPException(404, "No writing result for this session")
+    return result
 
 
 @app.post("/sessions/{session_id}/parts/{part_id}")

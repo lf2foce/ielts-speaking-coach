@@ -131,6 +131,12 @@ export function WelcomeStep({ onBegin }: { onBegin: (info: CandidateInfo) => voi
             Just practise talking — not scored
           </Link>
           <Link
+            href="/write"
+            className="rounded-xl border border-total-navy/20 px-4 py-3 text-center text-sm font-semibold text-total-navy transition hover:bg-total-navy/5"
+          >
+            Grade a piece of writing
+          </Link>
+          <Link
             href="/history"
             className="pt-1 text-center text-xs font-semibold text-total-gray underline-offset-2 hover:underline"
           >

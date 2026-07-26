@@ -22,6 +22,10 @@ dependencies = [
     # secret needed on the API side (IDENTITY doc §3). The [crypto] extra pulls in
     # the RSA backend PyJWKClient needs.
     "pyjwt[crypto]>=2.9",
+    # Extract text from an uploaded writing submission — pure-Python readers, no
+    # system binaries (docx = a zip of XML, pdf text = pypdf). See document_text.py.
+    "python-docx>=1.1",
+    "pypdf>=5.0",
 ]
 
 [project.optional-dependencies]
