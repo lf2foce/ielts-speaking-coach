@@ -161,6 +161,33 @@ export async function releaseResult(sessionId: string, auth: AuthHeaders): Promi
   if (!res.ok) throw new Error(`Couldn't release that result (${res.status})`);
 }
 
+export interface PartRef {
+  part_id: string;
+  prompt: string;
+}
+
+/** The recorded parts of a session, so a reviewer can pick one to hear. */
+export async function fetchParts(sessionId: string, auth: AuthHeaders): Promise<PartRef[]> {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/parts`, { headers: auth });
+  if (!res.ok) throw new Error(`Couldn't load the recordings (${res.status})`);
+  return res.json();
+}
+
+/** Fetch one part's recording and return an object URL to play it. The audio is
+ * private, so it's fetched with the caller's auth and turned into a local blob URL
+ * — the caller owns that URL and must revoke it when done. */
+export async function fetchPartAudio(
+  sessionId: string,
+  partId: string,
+  auth: AuthHeaders
+): Promise<string> {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/parts/${partId}/audio`, {
+    headers: auth,
+  });
+  if (!res.ok) throw new Error(`Couldn't load that recording (${res.status})`);
+  return URL.createObjectURL(await res.blob());
+}
+
 // --- manager: members & roles ------------------------------------------------
 
 export type MemberRole = "student" | "teacher" | "manager" | "owner";

@@ -21,7 +21,7 @@ import logging
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -372,6 +372,26 @@ def get_result(session_id: str, identity: RequiredIdentity) -> dict:
     if result is None:
         raise HTTPException(404, "No result for this session yet")
     return result
+
+
+@app.get("/sessions/{session_id}/parts")
+def list_session_parts(session_id: str, identity: RequiredIdentity) -> list[dict]:
+    """The recorded parts of a session (id + prompt), so a teacher can pick one to
+    hear. Same read rule as the result: the owner, or a teacher of its tenant."""
+    _require_can_read(session_id, identity)
+    return storage.list_parts(session_id)
+
+
+@app.get("/sessions/{session_id}/parts/{part_id}/audio")
+def part_audio(session_id: str, part_id: str, identity: RequiredIdentity) -> Response:
+    """Stream one part's recording so a teacher can listen before releasing. The
+    Blob store is private (student audio is PII), so the bytes are proxied here
+    behind the same owner/teacher check — never handed out as a public URL."""
+    _require_can_read(session_id, identity)
+    data = storage.get_part_audio_bytes(session_id, part_id)
+    if data is None:
+        raise HTTPException(404, "No audio for that part")
+    return Response(content=data, media_type="audio/wav")
 
 
 @app.get("/review-queue")

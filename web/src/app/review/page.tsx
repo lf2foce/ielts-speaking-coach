@@ -6,10 +6,14 @@ import { SignInButton, useAuth } from "@clerk/nextjs";
 import { Logo, PrimaryButton, Shell } from "@/components/total/shell";
 import {
   NotAReviewerError,
+  fetchParts,
+  fetchPartAudio,
   fetchReviewQueue,
   getResult,
   releaseResult,
+  type CriterionScore,
   type HeldItem,
+  type PartRef,
   type ScoreResult,
 } from "@/lib/api";
 import { useAuthHeaders } from "@/lib/auth-headers";
@@ -26,8 +30,110 @@ function formatDate(iso: string): string {
 type View =
   | { kind: "list" }
   | { kind: "loading-detail" }
-  | { kind: "detail"; item: HeldItem; result: ScoreResult }
+  | { kind: "detail"; item: HeldItem; result: ScoreResult; parts: PartRef[] }
   | { kind: "error"; message: string };
+
+function prettyPart(id: string): string {
+  if (id === "conversation") return "Conversation";
+  const m = id.match(/^part_(\d+)$/);
+  return m ? `Part ${m[1]}` : id;
+}
+
+/** One part's recording, fetched on demand — a teacher rarely needs to hear all
+ * five, so nothing downloads until they ask. The blob URL is revoked on unmount. */
+function PartAudio({
+  sessionId,
+  part,
+  getAuthHeaders,
+}: {
+  sessionId: string;
+  part: PartRef;
+  getAuthHeaders: () => Promise<Record<string, string>>;
+}) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => () => {
+    if (url) URL.revokeObjectURL(url);
+  }, [url]);
+
+  const load = async () => {
+    setLoading(true);
+    setErr(null);
+    try {
+      setUrl(await fetchPartAudio(sessionId, part.part_id, await getAuthHeaders()));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="border-t border-total-navy/10 py-2 first:border-t-0">
+      <p className="text-xs font-semibold text-total-navy-dark">{prettyPart(part.part_id)}</p>
+      {url ? (
+        <audio controls autoPlay src={url} className="mt-1 h-9 w-full" />
+      ) : (
+        <button
+          type="button"
+          onClick={load}
+          disabled={loading}
+          className="mt-1 text-xs font-semibold text-total-navy underline-offset-2 hover:underline disabled:opacity-50"
+        >
+          {loading ? "Loading…" : "▶ Listen"}
+        </button>
+      )}
+      {err && <p className="mt-1 text-xs text-red-600">{err}</p>}
+    </div>
+  );
+}
+
+/** Why the graders scored each criterion — the quotes they cited and how sure
+ * they were. Low confidence (under the 0.6 hold threshold) is flagged, since it's
+ * often the reason the result was held. */
+function GraderEvidence({ result }: { result: ScoreResult }) {
+  const criteria: [string, CriterionScore][] = [
+    ["Fluency & coherence", result.ielts.fluency_coherence],
+    ["Lexical resource", result.ielts.lexical_resource],
+    ["Grammatical range", result.ielts.grammatical_range_accuracy],
+    ["Pronunciation", result.ielts.pronunciation],
+  ];
+  return (
+    <div className="mt-3 rounded-2xl border border-total-navy/15 p-3">
+      <p className="mb-2 text-xs font-bold uppercase tracking-wide text-total-gray">
+        What the graders cited
+      </p>
+      <div className="space-y-2.5">
+        {criteria.map(([label, c]) => {
+          const lowConf = c.confidence < 0.6;
+          return (
+            <div key={label}>
+              <div className="flex items-baseline justify-between gap-2">
+                <span className="text-xs font-semibold text-total-navy-dark">{label}</span>
+                <span className="text-[11px] tabular-nums text-total-gray">
+                  band {c.score} ·{" "}
+                  <span className={lowConf ? "font-bold text-amber-600" : ""}>
+                    {Math.round(c.confidence * 100)}% sure
+                  </span>
+                </span>
+              </div>
+              <ul className="mt-0.5 space-y-0.5">
+                {c.cited_evidence.map((e, i) => (
+                  <li key={i} className="text-[11px] leading-snug text-total-gray">
+                    <span className="font-semibold text-total-navy-dark">{e.indicator}:</span>{" "}
+                    &ldquo;{e.evidence}&rdquo;
+                  </li>
+                ))}
+              </ul>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 /** The scores a teacher reads to decide whether a held result stands. A teacher-
  * facing cut of the same numbers the student sees, framed around the decision. */
@@ -95,8 +201,12 @@ export default function ReviewPage() {
   const open = async (item: HeldItem) => {
     setView({ kind: "loading-detail" });
     try {
-      const result = await getResult(item.session_id, await getAuthHeaders());
-      setView({ kind: "detail", item, result });
+      const headers = await getAuthHeaders();
+      const [result, parts] = await Promise.all([
+        getResult(item.session_id, headers),
+        fetchParts(item.session_id, headers),
+      ]);
+      setView({ kind: "detail", item, result, parts });
     } catch (err) {
       setView({ kind: "error", message: err instanceof Error ? err.message : String(err) });
     }
@@ -166,7 +276,7 @@ export default function ReviewPage() {
   }
 
   if (view.kind === "detail") {
-    const { item, result } = view;
+    const { item, result, parts } = view;
     return (
       <Shell>
         <div className="flex flex-1 flex-col overflow-y-auto">
@@ -190,7 +300,25 @@ export default function ReviewPage() {
 
           <ScoreSummary result={result} />
 
-          <div className="mt-auto flex flex-col gap-2 pt-4">
+          {parts.length > 0 && (
+            <div className="mt-3 rounded-2xl border border-total-navy/15 p-3">
+              <p className="mb-1 text-xs font-bold uppercase tracking-wide text-total-gray">
+                Listen back
+              </p>
+              {parts.map((part) => (
+                <PartAudio
+                  key={part.part_id}
+                  sessionId={item.session_id}
+                  part={part}
+                  getAuthHeaders={getAuthHeaders}
+                />
+              ))}
+            </div>
+          )}
+
+          <GraderEvidence result={result} />
+
+          <div className="mt-4 flex flex-col gap-2 pt-2">
             <PrimaryButton onClick={() => release(item)} disabled={releasing}>
               {releasing ? "Releasing…" : "Release to student"}
             </PrimaryButton>

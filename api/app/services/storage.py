@@ -484,6 +484,20 @@ def list_parts(session_id: str) -> list[dict]:
     return list(rows)
 
 
+def get_part_audio_bytes(session_id: str, part_id: str) -> bytes | None:
+    """The stored WAV bytes for one part, or None if there's no such part. Used to
+    stream a recording to a teacher reviewing a held result — the Blob store is
+    private, so the bytes are proxied through the API, never a public URL."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT audio_url FROM parts WHERE session_id = %s AND part_id = %s",
+            (session_id, part_id),
+        ).fetchone()
+    if row is None:
+        return None
+    return blob.get(row["audio_url"], access="private", token=BLOB_READ_WRITE_TOKEN).content
+
+
 # --- results (placement) ------------------------------------------------------
 
 
