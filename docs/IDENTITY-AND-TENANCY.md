@@ -233,6 +233,15 @@ Don't build these in Phase 1. Build the flat version, and know the seam: because
 memberships and their roles are our rows, adding a permissions table later is a
 migration, not a re-architecture.
 
+> **Revised by [`MULTI-CENTRE-AND-ROLES.md`](./MULTI-CENTRE-AND-ROLES.md)** after
+> reviewing phenau_v3's multi-tenant experience: the growth path is **not** a
+> permissions table (they tried finer-grained authz and dropped it) but a
+> three-axis model — keep the ladder flat, add *data scope* (classes) as an
+> orthogonal table, and keep the *platform tier* (super-admin) outside the ladder
+> entirely. The permissions table stays a last resort with an explicit trigger.
+> Doc 5 is the operating plan for many centres; this section stands as the
+> original reasoning.
+
 The current open endpoints map onto this:
 
 | Endpoint | After auth |

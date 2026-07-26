@@ -8,8 +8,9 @@ the order they depend on each other.
 | 0 | [`TOTAL_Speaking_Marking_Guidelines_Spec_v1.md`](./TOTAL_Speaking_Marking_Guidelines_Spec_v1.md) | The marking spec — the product's authority. Everything else serves this. | reference |
 | 1 | [`ARCHITECTURE.md`](./ARCHITECTURE.md) | How the app is built **today**: measure → judge → gate, browser-direct audio, the two modes. | **built** |
 | 2 | [`STORAGE-MIGRATION.md`](./STORAGE-MIGRATION.md) | SQLite + local files → Neon + Vercel Blob. The durable foundation. | **built** |
-| 3 | [`IDENTITY-AND-TENANCY.md`](./IDENTITY-AND-TENANCY.md) | principal / tenant / membership. Accounts, roles, history, and the multi-centre + B2C future. | planned |
-| 4 | [`DEPLOYMENT.md`](./DEPLOYMENT.md) | Where it runs: Vercel one-project, PyAV instead of ffmpeg, no Docker. | planned |
+| 3 | [`IDENTITY-AND-TENANCY.md`](./IDENTITY-AND-TENANCY.md) | principal / tenant / membership. Accounts, roles, history — Phase 1 (all three views) is live; §10 records the deltas. | **built** |
+| 4 | [`DEPLOYMENT.md`](./DEPLOYMENT.md) | Where it runs: web on Vercel, API on FastAPI Cloud — two deploys, both live. PyAV instead of ffmpeg, no Docker. | **built** |
+| 5 | [`MULTI-CENTRE-AND-ROLES.md`](./MULTI-CENTRE-AND-ROLES.md) | The operating model for onboarding many centres: the three-axis role model (evidence from phenau_v3), the platform tier, and the order of work. | planned |
 
 (Numbered here rather than as filename prefixes, so the cross-links between docs
 don't break. This table is the canonical order.)
@@ -29,9 +30,9 @@ Two layers, not two homes for the same thing.
   would be a real downgrade, and the code is written and tested. Python
   **verifies** the Clerk JWT; it doesn't run the login.
 
-On Vercel both live in one project — the Python is deployed as functions
-alongside Next.js. "Backend or frontend" isn't a choice between them: the compute
-backend is Python, auth is a frontend concern, and they meet at a verified JWT.
+They deploy separately — web to Vercel, the API to FastAPI Cloud (see doc 4).
+"Backend or frontend" isn't a choice between them: the compute backend is
+Python, auth is a frontend concern, and they meet at a verified JWT.
 
 ---
 
@@ -43,37 +44,33 @@ and durable history are real from day one, and multi-centre is a row away, not a
 rewrite away. This is the identity doc's rule made concrete: *model for
 multi-tenant, enforce minimally.*
 
-### Phase 1 — ship (single centre, everyone a student)
+### Phase 1 — ship (single centre) ✅ done
 
-The smallest thing that's real and doesn't have to be undone.
+Neon + Blob (doc 2), Clerk login + guest accounts, the three identity tables
+with one default centre tenant, `principal_id` + `tenant_id` stamped at create,
+students seeing their own history. Every row already knows its tenant.
 
-- **Neon + Blob** (doc 2) — durable storage. A prerequisite now, because history
-  must survive a deploy.
-- **Clerk login** (doc 3, §3) — test the auth flow for real, on web.
-- **The three identity tables** (`principals`, `tenants`, `memberships`) with
-  **one default centre tenant**, and `principal_id` + `tenant_id` stamped onto
-  each session at create.
-- Students log in, take tests and practise, and **see their own history**.
-- **No** teacher/manager views yet. **No** centre-switching. One tenant, one role.
+### Phase 2 — the three views ✅ done
 
-At the end of Phase 1: a working, single-centre product with real accounts and
-real history — and every row already knowing its tenant.
+Teacher (review queue with audio + cited evidence, release), manager (assign
+roles in-app), student (history + progress), the centre dashboard, and role
+checks on every endpoint. Also shipped along the way: the standalone **writing
+assessment** (upload an essay → IELTS Writing bands).
 
-### Phase 2 — the three views (still one centre, or the second one arrives)
+### Phase 2.5 — multi-centre foundation (next; doc 5)
 
-- **Teacher view** — the review queue, scoped to the tenant.
-- **Manager view** — tenant administration.
-- The **role checks** on every endpoint (doc 3, §6) start mattering, because now
-  there's more than one role.
-- The **second centre** is created — and because every row already carries its
-  tenant, this is a data change, not a migration.
+What onboarding a second centre actually blocks on — not roles, tenant plumbing:
+tenant resolution by membership (today every caller lands in the hardcoded
+default tenant), the platform super-admin + centre provisioning, invites, and
+personal tenants for centreless sign-ups. Doc 5 has the design and the order of
+work, with the role model held deliberately flat.
 
 ### Phase 3 — B2C and iOS
 
 - **iOS app** on the same Clerk + same Python API — no `/mobile/*` fork (doc 3,
   §7).
-- **Personal tenants** for B2C users who belong to no centre (doc 3, §2) — a
-  first-class tenant, not a null-centre special case.
+- **Class/cohort data-scoping** for large centres (doc 5, axis 2), behind a
+  per-tenant switch.
 - Row-level security as defence-in-depth, once the stakes and the tenant count
   justify it.
 
