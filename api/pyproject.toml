@@ -11,6 +11,13 @@ dependencies = [
     "google-genai>=1.0",
     "numpy>=2.0",
     "python-dotenv>=1.0",
+    # Durable storage (Phase 1): Postgres on Neon, audio on Vercel Blob (private).
+    "psycopg[binary]>=3.2",
+    "vercel>=0.5.0",
+    # Decodes the browser's webm/opus in pure Python — the ffmpeg *libraries* ship
+    # inside the wheel, so there's no ffmpeg binary to install and no Docker. See
+    # docs/DEPLOYMENT.md.
+    "av>=13.0",
 ]
 
 [project.optional-dependencies]

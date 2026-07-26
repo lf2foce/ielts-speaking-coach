@@ -42,8 +42,12 @@ RUBRIC_VERSION = "placeholder-0.1"  # bump when real rubric texts land
 MAPPING_TABLE_VERSION = "natgeo-correlation-1.0"
 PROMPT_VERSION = "2026-07-12.1"
 
-STORAGE_DIR = Path(os.getenv("STORAGE_DIR", BASE_DIR / "storage"))
-DB_PATH = STORAGE_DIR / "sessions.db"
+# Durable storage (Phase 1). Both come from the environment; without them the app
+# has nowhere to put a recording or a score. DATABASE_URL must be Neon's *pooled*
+# endpoint — the un-pooled one runs out of connections under a serverless or
+# multi-worker load.
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+BLOB_READ_WRITE_TOKEN = os.getenv("BLOB_READ_WRITE_TOKEN", "")
 
 # The web app's origin(s), comma-separated. The deployed front end lives on a
 # different host from the API, so its origin has to be allowed explicitly —

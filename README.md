@@ -33,7 +33,7 @@ nothing can be scored and no conversation can happen.
 # Terminal 1 — the API (leave it running)
 cd api
 uv sync                 # first time only
-cp .env.example .env    # first time only, then paste your Google API key in
+cp .env.example .env    # first time only, then fill in the keys (below)
 uv run uvicorn app.main:app --port 8000
 
 # Terminal 2 — the web app
@@ -45,8 +45,10 @@ pnpm dev                # → http://localhost:3000
 Open <http://localhost:3000> and allow microphone access. The welcome screen has
 both doors: take the test, or go straight to `/practice`.
 
-Requires `ffmpeg` on `PATH` (`brew install ffmpeg`) — browsers record webm/opus,
-which neither Gemini nor the feature extractor can read.
+`api/.env` needs three things: `GOOGLE_API_KEY`, `DATABASE_URL` (Neon Postgres,
+pooled), and `BLOB_READ_WRITE_TOKEN` (a **private** Vercel Blob store). No ffmpeg
+and no local disk — audio decodes in-process (PyAV) and everything durable lives
+in Neon + Blob.
 
 ### Useful endpoints
 
@@ -56,7 +58,8 @@ which neither Gemini nor the feature extractor can read.
   saw, and the evidence it cited for every score. Worth reading at least once —
   it's where you can tell whether a grader is reasoning or bluffing.
 
-Recordings and results are written to `api/storage/` (SQLite + WAV files).
+Records live in Neon Postgres; audio in a private Vercel Blob store. Nothing
+durable is on the box.
 
 ## What happens when a candidate finishes the test
 
@@ -101,9 +104,6 @@ used for real placement.
 
 ## Deploying
 
-The API is plain HTTP and will run anywhere — Render, Fly.io, Cloud Run, a VPS.
-The one thing that matters: **`api/storage/` must sit on a disk that survives
-restarts.** On ephemeral storage, every deploy silently destroys every recording
-and score — and a lost test means a student has to come back and sit it again.
-
-See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+The API is plain HTTP with no ffmpeg, no Docker, and no local disk — records go to
+Neon, audio to a private Vercel Blob store — so web and API can share one Vercel
+project. See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).

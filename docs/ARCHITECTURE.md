@@ -254,26 +254,24 @@ then re-derived from the corrected total.
 ## 6. Audio handling
 
 The browser records **webm/opus**. Neither Gemini nor the feature extractor can
-read it. `ffmpeg` is a hard dependency.
+read it, so it's decoded to 16 kHz mono PCM — with **PyAV**, in pure Python. The
+ffmpeg libraries ship inside PyAV's wheel, so there's no ffmpeg *binary* to
+install and no Docker (see [`DEPLOYMENT.md`](./DEPLOYMENT.md)). `storage._decode_pcm`
+is the only place audio is decoded.
 
-Clips are decoded **one at a time** to 16 kHz mono PCM and joined in Python:
+Clips are decoded **one at a time** and joined in Python:
 
 ```
-clip 0 ──ffmpeg──► PCM ┐
-clip 1 ──ffmpeg──► PCM ├──► concat ──► part_N.wav (16 kHz mono)
+clip 0 ──PyAV──► PCM ┐
+clip 1 ──PyAV──► PCM ├──► concat ──► WAV bytes ──► Blob (private)
 clip 2 ──✗ undecodable │       (dropped, logged)
-clip 3 ──ffmpeg──► PCM ┘
+clip 3 ──PyAV──► PCM ┘
 ```
-
-Both of ffmpeg's own concat mechanisms were tried and rejected:
-- the **concat demuxer** stream-copies Matroska headers and fails intermittently
-  (`End of file`, exit 187) — the worst kind of bug;
-- the **concat filter** takes the whole part down when any single input is
-  unreadable.
 
 Decoding each clip in isolation means one unusable answer costs that answer, not
-the part. If nothing decodes, `NoDecodableAudio` → HTTP 422 → the part is
-missing → scoring holds the result.
+the part — a candidate who taps "Done" the instant a question ends leaves a
+container header with no frames, which is undecodable. If nothing decodes,
+`NoDecodableAudio` → HTTP 422 → the part is missing → scoring holds the result.
 
 ### Measurement (deterministic, no LLM)
 
@@ -294,38 +292,42 @@ systematically punishes the candidates who spoke most.
 
 ## 7. Data structures
 
-### SQLite — `api/storage/sessions.db`
+### Neon Postgres (records) + Vercel Blob (audio)
 
 ```sql
-sessions(id PK, created_at, candidate_json, status, mode)
+sessions(id PK, created_at timestamptz, candidate jsonb, status, mode)
     mode:   'placement' | 'practice'      -- the two must never be confused
     status: 'collecting' | 'held' | 'released' | 'reviewed'
-    candidate_json: empty {} for practice — it places nobody, so it holds no name
+    candidate: empty {} for practice — it places nobody, so it holds no name
 
-parts(session_id, part_id, prompt, audio_path, created_at)
+parts(session_id, part_id, prompt, audio_url, created_at)
     PRIMARY KEY (session_id, part_id)     -- re-upload overwrites
-    part_id: 'part_1'..'part_5'           -- placement; warm-up is never stored
-             'conversation'               -- practice
+    audio_url: the PRIVATE Blob URL, not a local path
+    part_id:   'part_1'..'part_5'         -- placement; warm-up is never stored
+               'conversation'             -- practice
 
--- Placement: scores that place a student.
-results(session_id PK, created_at,
-        evidence_hash,                     -- sha256 of the evidence pack
-        rubric_version, mapping_table_version,
-        grader_model, prompt_version,      -- ← traceability, spec §8
-        evidence_json, pathways_json, ielts_json, feedback_json,
-        held, hold_reasons_json)
+-- Placement: scores that place a student. jsonb columns, real boolean.
+results(session_id PK, created_at, evidence_hash,
+        rubric_version, mapping_table_version, grader_model, prompt_version,
+        evidence jsonb, pathways jsonb, ielts jsonb, feedback jsonb,
+        held boolean, hold_reasons jsonb)
 
 -- Practice: advice that places nobody. A separate table on purpose.
-reviews(session_id PK, created_at, transcript, features_json, coaching_json)
+reviews(session_id PK, created_at, transcript, features jsonb, coaching jsonb)
 ```
 
-Audio: `api/storage/audio/{session_id}/{part_id}.wav` — 16 kHz mono, whatever
-route it arrived by.
+Audio lives in a **private** Vercel Blob store, one WAV per part
+(`{session_id}/{part_id}.wav`). It's never a public URL — student audio is PII.
+The scoring pipeline reads it back through `storage.open_part_audio`, which fetches
+the blob into a temp file and yields a plain `Path`, so `audio_features` and
+`gemini` never learn where the bytes live. See
+[`STORAGE-MIGRATION.md`](./STORAGE-MIGRATION.md).
 
-**Adding a column later.** `CREATE TABLE IF NOT EXISTS` does nothing to a table
-that already exists, so a column added after the fact never lands on an existing
-database. `storage._migrate()` is where that gets fixed — `mode` is the worked
-example.
+**Adding a column later.** A column added after tables exist needs a real
+migration step — `CREATE TABLE IF NOT EXISTS` won't add it. Run the DDL against
+Neon by hand, or add a migration tool when the schema starts moving (the identity
+tables in [`IDENTITY-AND-TENANCY.md`](./IDENTITY-AND-TENANCY.md) are the next
+change that will want one).
 
 **Why the version stamps.** A score released today may be challenged next term,
 after the rubric and the prompts have moved on. Without recording *which*

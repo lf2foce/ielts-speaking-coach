@@ -9,7 +9,6 @@ Order matters and is dictated by the spec:
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 
 from app.config import (
     GRADER_MODEL,
@@ -23,16 +22,16 @@ from app.graders import pathways as grader_a
 from app.services import audio_features, feedback, gemini, holds, storage, text_features
 
 
-async def _build_part_evidence(part: dict) -> dict:
-    """Measure and transcribe one part. The Gemini calls are async; the ffmpeg
-    and numpy work goes to a thread — so all five parts prepare concurrently."""
-    audio_path = Path(part["audio_path"])
-
-    audio, transcript, pronunciation = await asyncio.gather(
-        asyncio.to_thread(audio_features.extract, audio_path),
-        gemini.transcribe(audio_path),
-        gemini.pronunciation_read(audio_path),
-    )
+async def _build_part_evidence(session_id: str, part: dict) -> dict:
+    """Measure and transcribe one part. The audio is fetched from Blob into a
+    temp file for the length of this call; the numpy work goes to a thread and
+    the Gemini calls are async, so all five parts prepare concurrently."""
+    async with storage.open_part_audio(session_id, part["part_id"]) as audio_path:
+        audio, transcript, pronunciation = await asyncio.gather(
+            asyncio.to_thread(audio_features.extract, audio_path),
+            gemini.transcribe(audio_path),
+            gemini.pronunciation_read(audio_path),
+        )
 
     text = text_features.extract(
         transcript, duration_s=audio.duration_s, speech_s=audio.speech_s
@@ -60,7 +59,9 @@ async def _score_session(session_id: str) -> dict:
     if not parts:
         raise ValueError(f"session {session_id} has no recorded parts")
 
-    evidence = list(await asyncio.gather(*(_build_part_evidence(p) for p in parts)))
+    evidence = list(
+        await asyncio.gather(*(_build_part_evidence(session_id, p) for p in parts))
+    )
     pronunciation_reads = [
         {**p["pronunciation"], "part_id": p["part_id"]} for p in evidence
     ]

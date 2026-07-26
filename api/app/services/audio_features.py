@@ -10,9 +10,6 @@ contradict them").
 from __future__ import annotations
 
 import math
-import shutil
-import subprocess
-import tempfile
 import wave
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -63,26 +60,6 @@ class AudioFeatures:
         data = asdict(self)
         data["pauses"] = [asdict(p) for p in self.pauses]
         return data
-
-
-def _decode_to_wav(source: Path) -> Path:
-    """Browsers record webm/opus, which Gemini won't accept and we can't read
-    as PCM — normalise to 16 kHz mono WAV first."""
-    if shutil.which("ffmpeg") is None:
-        raise RuntimeError("ffmpeg is required to decode browser audio but was not found on PATH")
-
-    target = Path(tempfile.mkdtemp()) / "audio.wav"
-    subprocess.run(
-        [
-            "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-i", str(source),
-            "-ac", "1", "-ar", str(SAMPLE_RATE),
-            "-c:a", "pcm_s16le",
-            str(target),
-        ],
-        check=True,
-    )
-    return target
 
 
 def _read_samples(wav_path: Path) -> np.ndarray:
@@ -163,9 +140,10 @@ def _snr_db(energies: np.ndarray, mask: np.ndarray) -> float:
 
 
 def extract(audio_path: Path) -> AudioFeatures:
-    """Measure one part's recording."""
-    wav_path = _decode_to_wav(audio_path)
-    samples = _read_samples(wav_path)
+    """Measure one part's recording. The file is always 16 kHz mono WAV — storage
+    is the single writer and produces exactly that — so it's read directly, no
+    decode step and no ffmpeg."""
+    samples = _read_samples(audio_path)
 
     duration_s = len(samples) / SAMPLE_RATE
     energies = _frame_energies(samples)

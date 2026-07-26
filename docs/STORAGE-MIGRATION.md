@@ -1,9 +1,23 @@
 # Storage migration: SQLite + local files → Neon + Vercel Blob
 
-**Status: planned, not built.** The code still uses SQLite and local WAV files.
-This is the plan for moving off them, to be done when there are real students —
-because at that point "one disk, no backup" means a lost disk is a lost test,
-and a lost test is a student who has to come back and sit it again.
+**Status: built and verified end-to-end** against real Neon + Vercel Blob (private
+store) + PyAV — create session, decode a browser clip, store it, read it back,
+measure it, score/coach, persist, all through the API. The notes below are how it
+was done and why; they double as the map for the next person changing it.
+
+What actually shipped, versus the plan:
+- **Database:** Neon Postgres via `psycopg` (sync). `jsonb` columns (no manual
+  json dumps/loads), real `boolean` and `timestamptz`.
+- **Audio:** Vercel Blob, **private** store — student audio is PII, so no public
+  URLs. Written with the official `vercel` Python SDK (`access="private"`), read
+  back through `open_part_audio` into a temp file.
+- **Decoding:** **PyAV**, not ffmpeg — the codecs ship inside the wheel, so there
+  is no ffmpeg binary and no Docker. `gemini` and `audio_features` both had their
+  own ffmpeg calls removed; only `storage._decode_pcm` decodes now, in pure
+  Python.
+
+The rest of this doc is the original plan, kept because the *reasoning* still
+explains the shape of the code.
 
 Target stack: **Neon** (Postgres) for the database, **Vercel Blob** for audio,
 **Vercel** for both web and API. Once storage is external the API is stateless,

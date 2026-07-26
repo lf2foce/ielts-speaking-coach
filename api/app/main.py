@@ -18,10 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import shutil
 import uuid
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,9 +28,10 @@ from pydantic import BaseModel
 
 from app.config import (
     ALLOWED_ORIGINS,
+    BLOB_READ_WRITE_TOKEN,
+    DATABASE_URL,
     GOOGLE_API_KEY,
     SCORING_TIMEOUT_SECONDS,
-    STORAGE_DIR,
 )
 from app.services import coaching as coaching_service
 from app.services import gemini, pipeline, storage
@@ -60,31 +59,23 @@ def _warn_about_misconfiguration() -> None:
     """Shout on startup about the things that otherwise fail silently later.
 
     Each of these deploys fine and then breaks on the first real request, at
-    which point the browser reports something misleading — a missing ffmpeg
-    surfaces as a 500 dressed up as a CORS error, and a missing origin surfaces
-    as a CORS error that isn't one.
+    which point the browser reports something misleading — a missing origin
+    surfaces as a CORS error that isn't one.
     """
-    if shutil.which("ffmpeg") is None:
-        logger.error(
-            "ffmpeg is NOT installed. Every recording passes through it — uploads "
-            "will fail. Deploy the Dockerfile rather than a bare Python runtime."
-        )
-
     if not GOOGLE_API_KEY:
         logger.error("GOOGLE_API_KEY is not set. Nothing can be transcribed or scored.")
+
+    if not DATABASE_URL:
+        logger.error("DATABASE_URL is not set. There is nowhere to store a session or score.")
+
+    if not BLOB_READ_WRITE_TOKEN:
+        logger.error("BLOB_READ_WRITE_TOKEN is not set. There is nowhere to store audio.")
 
     if all("localhost" in origin for origin in ALLOWED_ORIGINS):
         logger.warning(
             "ALLOWED_ORIGINS is still only localhost (%s). A deployed web app will "
             "be blocked, and the browser will call it a CORS error.",
             ", ".join(ALLOWED_ORIGINS),
-        )
-
-    if STORAGE_DIR == Path(__file__).resolve().parent.parent / "storage":
-        logger.warning(
-            "STORAGE_DIR is the default (%s). In a container this is ephemeral: "
-            "every deploy destroys every recording and score. Point it at a mounted disk.",
-            STORAGE_DIR,
         )
 
 
@@ -116,9 +107,9 @@ def health() -> dict:
     useless rather than just that the process is up."""
     return {
         "ok": True,
-        "ffmpeg": shutil.which("ffmpeg") is not None,
         "google_api_key": bool(GOOGLE_API_KEY),
-        "storage_dir": str(STORAGE_DIR),
+        "database": bool(DATABASE_URL),
+        "blob": bool(BLOB_READ_WRITE_TOKEN),
         "allowed_origins": ALLOWED_ORIGINS,
     }
 
@@ -201,11 +192,11 @@ async def review_practice(session_id: str) -> dict:
     if conversation is None:
         raise HTTPException(400, "Nothing was recorded in this conversation")
 
-    audio_path = Path(conversation["audio_path"])
     try:
         async with asyncio.timeout(SCORING_TIMEOUT_SECONDS):
-            transcript = await gemini.transcribe(audio_path)
-            features, coaching = await coaching_service.review(audio_path, transcript)
+            async with storage.open_part_audio(session_id, "conversation") as audio_path:
+                transcript = await gemini.transcribe(audio_path)
+                features, coaching = await coaching_service.review(audio_path, transcript)
     except TimeoutError as exc:
         raise HTTPException(504, "The review took too long. Your recording is saved.") from exc
     except Exception as exc:

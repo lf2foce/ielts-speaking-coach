@@ -1,170 +1,118 @@
 # Deployment
 
-The API is **plain HTTP**. It will run anywhere that runs a container: Render,
-Fly.io, Cloud Run, a VPS, whatever you like.
+The API is **plain HTTP with no local state and no system binaries** — no ffmpeg,
+no Docker, no disk. It runs on a bare Python runtime anywhere, Vercel included.
+Everything durable lives off-box: **Neon** (Postgres) for records, **Vercel Blob**
+(private) for audio.
 
-That is not an accident, and it is worth understanding why — because the obvious
-way to build the live conversations takes it away.
+Two design decisions bought that, and both are worth understanding before you
+change anything.
 
 ---
 
-## The one design decision that made this easy
+## Decision 1 — the audio never touches the server
 
 The live conversations (Part 2's examiner, the practice partner) run **browser ↔
-Gemini Live over a WebSocket**. The audio never touches this server. It only:
+Gemini Live over a WebSocket**. The server only mints a short-lived token
+(`app/services/voice_token.py`) and takes delivery of the **recording** afterwards.
 
-1. mints a short-lived token so the browser can open that line
-   (`app/services/voice_token.py`), and
-2. receives the **recording** afterwards, like every other part.
-
-The alternative — and the one this project built first — is to put the server in
-the middle of the audio: pipecat holding a **WebRTC** connection, receiving the
-stream, talking to Gemini on the browser's behalf. It works. It is also what
+The alternative — and the one this project built first — put the server in the
+middle of the audio: pipecat holding a **WebRTC** connection. It works, and it
 imposed all of this:
 
 | | Server-side WebRTC | Browser-direct (now) |
 |---|---|---|
 | Transport | WebRTC / **UDP** | WebSocket / **443** |
-| Serverless | **impossible** — a call lives for minutes in process memory | fine |
-| Instances | **one** — ICE candidates must reach the process that answered the offer | any number |
-| Render, Railway | **no** — HTTP only, no inbound UDP | yes |
-| Image | ~650 MB (aiortc + ONNX runtime) | **~63 MB** |
+| Serverless | **impossible** — a call lives for minutes in memory | fine |
+| Instances | **one** — ICE must reach the process that answered | any number |
 | React Native | needs `react-native-webrtc` | a plain WebSocket |
 
-Three deployment constraints and 600 MB — bought with a capability nothing in the
-app was using. The scoring and the coaching are both **post-hoc**: they read a
-file, not a stream. The server never needed to hear the conversation live.
+The scoring and coaching are **post-hoc** — they read a file, not a stream — so
+the server never needed the live audio. The WebRTC code is parked in
+`api/app/_parked_pipecat/`, with the five things that would justify it (phone
+practice and group classes are the realistic ones).
 
-The code is kept, unplugged, in `api/app/_parked_pipecat/`, with the five things
-that would justify plugging it back in (phone practice and group classes are the
-realistic ones). Read that before you assume you need it — the pause-taxonomy gap
-in particular looks like it needs a live pipeline and does not.
+## Decision 2 — no ffmpeg binary, so no Docker
+
+The browser records webm/opus, which neither Gemini nor the feature extractor can
+read. The obvious fix is the ffmpeg *binary*, which managed Python runtimes don't
+ship and won't let you install — which is what forced Docker.
+
+Instead the app decodes with **PyAV**: the ffmpeg *libraries* ship inside the pip
+wheel, so decoding happens in-process, in pure Python, with nothing to install.
+Only `storage._decode_pcm` decodes; `gemini` and `audio_features` read the stored
+16 kHz mono WAV directly. No ffmpeg on the host, no Dockerfile.
 
 ---
 
-## What the data lives in
+## Where the data lives
 
-| | Today | Why it's fine, for now |
+| | | |
 |---|---|---|
-| **Database** | SQLite — one file, `api/storage/sessions.db` | A placement test at one language centre is not a high-write workload. SQLite is a real database, not a toy. |
-| **Audio** | WAV files on local disk, `api/storage/audio/{session}/` | ~1.5 MB per practice conversation; a full 5-part test is more like 10–20 MB. |
+| **Records** | Neon Postgres (`DATABASE_URL`, pooled endpoint) | sessions, parts, results, reviews |
+| **Audio** | Vercel Blob, **private** store (`BLOB_READ_WRITE_TOKEN`) | one private WAV per part; PII, never a public URL |
 
-Both live **on the server's own disk**, and that is the one thing you still have
-to be careful about.
+Because both are off-box, the server is stateless — which is what lets it be
+serverless, scale horizontally, and survive every deploy without losing a single
+student's test. That last point is the whole reason this migration happened: on
+local disk, every redeploy destroyed everything.
 
-## The disk must survive restarts
-
-SQLite is not the risk. **Ephemeral storage is.**
-
-"It's only lost on a restart" sounds tolerable until you count how often a
-restart happens: every deploy, every crash, every platform migration, and — on a
-free tier — every time the service idles out. So "only on a restart" means "every
-time you ship".
-
-And what's lost isn't rows. It's a student's test. There is no recovering it: no
-audio, no transcript, no score. They have to come back and sit it again.
-
-So: attach a **persistent disk / volume** for `api/storage/`, on whatever platform
-you pick. On a VPS this is just the disk, and you get it for free.
+Neon's connection string must be the **pooled** (`-pooler`) host, or connections
+run out under a serverless or multi-worker load.
 
 ---
 
-## Deploying: API on Render, web on Vercel
+## Deploying: one Vercel project
 
-The API goes up first — the web app needs its URL.
+Both the web app and the Python API can live in a single Vercel project — Next.js
+as the framework, the FastAPI app as a Python Function (Vercel's Python runtime is
+GA and supports ASGI/FastAPI). The web calls `/api/*`; a rewrite routes it to the
+Python function.
 
-### 1. The API, on Render
+Set these environment variables in the Vercel project (never in the repo):
 
-Render reads [`render.yaml`](../render.yaml): **New → Blueprint**, point it at the
-repo. Three things in that file are not defaults, and each one is a mistake
-someone has already made:
+- `GOOGLE_API_KEY`
+- `DATABASE_URL` — Neon, pooled
+- `BLOB_READ_WRITE_TOKEN` — the Blob store is auto-connected on Vercel, but set it
+  for local dev against the same store
+- `ALLOWED_ORIGINS` — the deployed web origin (or, in one project, same-origin, so
+  this can stay the localhost default; still set it if the API answers a different
+  host)
 
-**It builds from the Dockerfile, not Render's Python runtime.** The app needs
-`ffmpeg` — every recording the browser makes is webm/opus, which neither Gemini
-nor the feature extractor can read. Managed Python runtimes don't ship ffmpeg and
-won't let you install it, so the app would deploy green and then 500 on the first
-upload.
+> **Not yet verified on Vercel.** The Python-runtime function entry (how Vercel
+> maps `/api/*` to `app.main:app`) is the one piece proven only at first deploy —
+> the storage stack itself (Neon + Blob + PyAV) is verified end-to-end locally. If
+> Vercel's Python function wiring fights you, the fallback is any container host
+> (Fly, Render, a VPS) running `uvicorn app.main:app` — the app is a normal ASGI
+> app and needs nothing special now that it has no ffmpeg and no disk.
 
-**It is on a paid plan, with a disk.** Not to be generous — a free instance has no
-disk and spins down when idle, and *the disk is the whole point*. Without one,
-every deploy and every idle timeout silently destroys every recording and every
-score. A lost test is not lost data; it is a student who has to come back and sit
-it again.
+### Health check
 
-**`ALLOWED_ORIGINS` must be your Vercel URL.** Set it in the dashboard once you
-have one (below). Leave it wrong and every call fails — and the browser reports it
-as a CORS error, which sends you hunting for a CORS bug that isn't there.
-
-Set `GOOGLE_API_KEY` in the dashboard (`sync: false` in the blueprint keeps it out
-of the repo).
-
-Then check `https://<your-api>.onrender.com/health`. It tells you the four things
-that actually matter:
+`GET /health` reports the things that make the app useless while still answering:
 
 ```json
-{ "ok": true, "ffmpeg": true, "google_api_key": true,
-  "storage_dir": "/var/data", "allowed_origins": ["https://…"] }
+{ "ok": true, "google_api_key": true, "database": true, "blob": true,
+  "allowed_origins": ["https://…"] }
 ```
 
-`ffmpeg: false` or `google_api_key: false` means the app is up and useless. The
-startup logs say so too, loudly.
+`database: false` or `blob: false` means it's up and useless; the startup logs say
+so too, loudly.
 
-### 2. The web app, on Vercel
+### Before letting a student near it
 
-Import the repo, then:
-
-- **Root Directory:** `web`
-- **Environment variable:** `NEXT_PUBLIC_API_BASE` = `https://<your-api>.onrender.com`
-  (no trailing slash)
-
-Everything else is a normal Next.js build.
-
-### 3. Close the loop
-
-Go back to Render and set `ALLOWED_ORIGINS` to the Vercel URL Vercel just gave
-you, then redeploy. The API has to be told who's allowed to call it, and it cannot
-know that until the front end exists.
-
-### What to check before letting a student near it
-
-- `/health` reports `ffmpeg: true` and `google_api_key: true`
+- `/health` reports `google_api_key`, `database`, and `blob` all true
 - A practice conversation connects and the model speaks
-- **Redeploy, then load a previous result.** If it's gone, the disk isn't mounted,
-  and you have just found that out with your own test rather than with someone's
-  placement.
+- Run one test, then **redeploy and reload the result** — it should still be there.
+  (It will be: the data is in Neon + Blob, not on the box. But prove it with your
+  own test, not a student's placement.)
 
 ---
 
-## When to outgrow SQLite and local files
+## The one thing still deferred
 
-Not yet — but know the tripwires. Move when **any** of these becomes true:
-
-**You need more than one server.** SQLite is a file. Two instances means two
-files, and sessions start vanishing depending on which one answered. This is the
-first and most likely reason.
-
-**The recordings must not be lost.** One disk, no backup. A student's test is
-irreplaceable — they'd have to sit it again. If that's unacceptable, the audio
-belongs in object storage (S3, R2) with its own durability, not on the same disk
-as the process that writes it.
-
-**Retention has to be enforced.** Spec §8 requires raw audio to be purged on a
-policy (default 90 days) while scores and transcripts are kept.
-`storage.purge_expired_audio()` deliberately raises `NotImplementedError` so this
-can't be quietly forgotten. It's much easier to implement against object storage
-with lifecycle rules than against a directory you have to sweep yourself.
-
-The migration is contained: the DB and audio writes are all in
-`app/services/storage.py`, and the measure/judge/gate architecture never touches
-storage, so it's invisible to the swap. It is *not* quite one file — the audio is
-read back by `pipeline.py` and `main.py` via a local path, and that read path has
-to learn to fetch from object storage — but it's plumbing, not the building.
-
-**The full plan is written up:** [`STORAGE-MIGRATION.md`](./STORAGE-MIGRATION.md)
-— target stack (Neon + Vercel Blob), the exact SQL edits, the audio-read seam,
-the sync-vs-async decision, and the order of operations.
-
-**Do not do it pre-emptively.** Postgres plus object storage is two more things
-to run, two more things to break, and two more bills — for a test that a single
-box serves comfortably. Start simple. Move when one of the tripwires above
-actually trips, and you'll know exactly which one and why.
+**Retention.** `storage.purge_expired_audio()` still raises `NotImplementedError`.
+Spec §8 wants raw audio purged on a policy (default 90 days) while scores and
+transcripts are kept. Against Blob it's now straightforward — list `parts` older
+than the window, `blob.delete` each `audio_url`, null the column — but it needs a
+scheduled job (a Vercel Cron) to run it. Wire that before production; until then
+audio accumulates in the Blob store.

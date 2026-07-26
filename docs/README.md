@@ -7,7 +7,7 @@ the order they depend on each other.
 |---|---|---|---|
 | 0 | [`TOTAL_Speaking_Marking_Guidelines_Spec_v1.md`](./TOTAL_Speaking_Marking_Guidelines_Spec_v1.md) | The marking spec — the product's authority. Everything else serves this. | reference |
 | 1 | [`ARCHITECTURE.md`](./ARCHITECTURE.md) | How the app is built **today**: measure → judge → gate, browser-direct audio, the two modes. | **built** |
-| 2 | [`STORAGE-MIGRATION.md`](./STORAGE-MIGRATION.md) | SQLite + local files → Neon + Vercel Blob. The durable foundation everything else needs. | planned |
+| 2 | [`STORAGE-MIGRATION.md`](./STORAGE-MIGRATION.md) | SQLite + local files → Neon + Vercel Blob. The durable foundation. | **built** |
 | 3 | [`IDENTITY-AND-TENANCY.md`](./IDENTITY-AND-TENANCY.md) | principal / tenant / membership. Accounts, roles, history, and the multi-centre + B2C future. | planned |
 | 4 | [`DEPLOYMENT.md`](./DEPLOYMENT.md) | Where it runs: Vercel one-project, PyAV instead of ffmpeg, no Docker. | planned |
 
