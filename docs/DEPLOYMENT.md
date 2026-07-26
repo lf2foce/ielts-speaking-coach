@@ -154,11 +154,17 @@ policy (default 90 days) while scores and transcripts are kept.
 can't be quietly forgotten. It's much easier to implement against object storage
 with lifecycle rules than against a directory you have to sweep yourself.
 
-The migration is small and the seams are already there: everything that touches
-storage goes through `app/services/storage.py`. Swapping SQLite for Postgres and
-the audio directory for S3 means rewriting that one module, not the app.
+The migration is contained: the DB and audio writes are all in
+`app/services/storage.py`, and the measure/judge/gate architecture never touches
+storage, so it's invisible to the swap. It is *not* quite one file — the audio is
+read back by `pipeline.py` and `main.py` via a local path, and that read path has
+to learn to fetch from object storage — but it's plumbing, not the building.
+
+**The full plan is written up:** [`STORAGE-MIGRATION.md`](./STORAGE-MIGRATION.md)
+— target stack (Neon + Vercel Blob), the exact SQL edits, the audio-read seam,
+the sync-vs-async decision, and the order of operations.
 
 **Do not do it pre-emptively.** Postgres plus object storage is two more things
 to run, two more things to break, and two more bills — for a test that a single
-box serves comfortably. Start on the VPS. Move when one of the tripwires above
+box serves comfortably. Start simple. Move when one of the tripwires above
 actually trips, and you'll know exactly which one and why.
