@@ -250,6 +250,39 @@ export async function getWriting(sessionId: string, auth: AuthHeaders): Promise<
   return res.json();
 }
 
+// --- staff dashboard ---------------------------------------------------------
+
+export interface DashboardStats {
+  totals: {
+    placements: number;
+    practices: number;
+    writings: number;
+    pending_review: number;
+    writing_indicative: number;
+    students: number;
+    last_7_days: number;
+  };
+  speaking_levels: Record<string, number>;
+  writing_bands: Record<string, number>;
+  weaknesses: { criterion: string; count: number }[];
+  weekly: { week: string; count: number }[];
+  recent: {
+    session_id: string;
+    mode: "placement" | "practice" | "writing";
+    name: string | null;
+    outcome: string;
+    held: boolean;
+    created_at: string;
+  }[];
+}
+
+export async function fetchDashboard(auth: AuthHeaders): Promise<DashboardStats> {
+  const res = await fetch(`${API_BASE}/dashboard`, { headers: auth });
+  if (res.status === 403) throw new NotAReviewerError("Staff access only.");
+  if (!res.ok) throw new Error(`Couldn't load the dashboard (${res.status})`);
+  return res.json();
+}
+
 // --- manager: members & roles ------------------------------------------------
 
 export type MemberRole = "student" | "teacher" | "manager" | "owner";

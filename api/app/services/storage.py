@@ -651,6 +651,144 @@ def get_review(session_id: str) -> dict | None:
     return row
 
 
+# --- dashboard ----------------------------------------------------------------
+
+# Criterion keys → the labels staff see. Speaking and writing each contribute
+# their four; the dashboard's "common weaknesses" counts the lowest-scoring one
+# per scored session.
+_SPEAKING_CRITERIA = {
+    "fluency_coherence": "Fluency & Coherence",
+    "lexical_resource": "Lexical Resource (speaking)",
+    "grammatical_range_accuracy": "Grammatical Range (speaking)",
+    "pronunciation": "Pronunciation",
+}
+_WRITING_CRITERIA = {
+    "task_response": "Task Response",
+    "coherence_cohesion": "Coherence & Cohesion",
+    "lexical_resource": "Lexical Resource (writing)",
+    "grammatical_range_accuracy": "Grammatical Range (writing)",
+}
+
+
+def _weakest(scores: dict, criteria: dict[str, str]) -> str | None:
+    """The label of the lowest-scoring criterion in a result's jsonb, or None if
+    the shape is missing/partial (a result saved by an older build)."""
+    try:
+        bands = {key: scores[key]["score"] for key in criteria}
+    except (KeyError, TypeError):
+        return None
+    return criteria[min(bands, key=lambda k: bands[k])]
+
+
+def dashboard_stats(tenant_id: str) -> dict:
+    """The whole-centre picture for the staff dashboard, in one pass.
+
+    Pulls the tenant's most recent sessions (capped — a centre is hundreds of
+    rows, not millions) and aggregates in Python: honest and simple. If a tenant
+    ever outgrows the cap, the move is SQL GROUP BYs, not a bigger cap.
+    """
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT s.id, s.mode, s.created_at, s.status, s.principal_id, s.candidate,
+                      r.pathways, r.ielts, r.held AS r_held,
+                      rv.session_id IS NOT NULL AS reviewed,
+                      w.writing AS w_writing, w.held AS w_held
+               FROM sessions s
+               LEFT JOIN results r ON r.session_id = s.id
+               LEFT JOIN reviews rv ON rv.session_id = s.id
+               LEFT JOIN writing_results w ON w.session_id = s.id
+               WHERE s.tenant_id = %s
+               ORDER BY s.created_at DESC
+               LIMIT 1000""",
+            (tenant_id,),
+        ).fetchall()
+
+    now = _now()
+    totals = {
+        "placements": 0, "practices": 0, "writings": 0,
+        "pending_review": 0, "writing_indicative": 0,
+        "students": 0, "last_7_days": 0,
+    }
+    principals: set[str] = set()
+    speaking_levels: dict[str, int] = {}
+    writing_bands: dict[str, int] = {}
+    weaknesses: dict[str, int] = {}
+    weekly: dict[str, int] = {}
+    recent: list[dict] = []
+
+    for row in rows:
+        mode = row["mode"]
+        if mode == "placement":
+            totals["placements"] += 1
+        elif mode == "practice":
+            totals["practices"] += 1
+        elif mode == "writing":
+            totals["writings"] += 1
+
+        if row["principal_id"]:
+            principals.add(row["principal_id"])
+        age = now - row["created_at"]
+        if age.days < 7:
+            totals["last_7_days"] += 1
+        # ISO year-week bucket, e.g. "2026-W30" — the page shows the last 8.
+        iso = row["created_at"].isocalendar()
+        weekly_key = f"{iso.year}-W{iso.week:02d}"
+        weekly[weekly_key] = weekly.get(weekly_key, 0) + 1
+
+        outcome = None
+        if row["pathways"]:
+            level = row["pathways"].get("level")
+            band = (row["ielts"] or {}).get("overall_band")
+            if level:
+                speaking_levels[level] = speaking_levels.get(level, 0) + 1
+            if row["r_held"]:
+                totals["pending_review"] += 1
+            if row["ielts"]:
+                label = _weakest(row["ielts"], _SPEAKING_CRITERIA)
+                if label:
+                    weaknesses[label] = weaknesses.get(label, 0) + 1
+            outcome = f"{level} · band {band}" if band is not None else level
+        elif row["w_writing"]:
+            band = row["w_writing"].get("overall_band")
+            if band is not None:
+                key = f"{band:g}"
+                writing_bands[key] = writing_bands.get(key, 0) + 1
+            if row["w_held"]:
+                totals["writing_indicative"] += 1
+            label = _weakest(row["w_writing"], _WRITING_CRITERIA)
+            if label:
+                weaknesses[label] = weaknesses.get(label, 0) + 1
+            outcome = f"band {band}" if band is not None else None
+        elif row["reviewed"]:
+            outcome = "reviewed"
+
+        if len(recent) < 10:
+            candidate = row["candidate"] or {}
+            recent.append({
+                "session_id": row["id"],
+                "mode": mode,
+                "name": candidate.get("full_name") or None,
+                "outcome": outcome or ("not finished" if row["status"] == "collecting" else "no result"),
+                "held": bool(row["r_held"]) or bool(row["w_held"]),
+                "created_at": row["created_at"].isoformat(),
+            })
+
+    totals["students"] = len(principals)
+    return {
+        "totals": totals,
+        "speaking_levels": speaking_levels,
+        "writing_bands": writing_bands,
+        "weaknesses": sorted(
+            ({"criterion": label, "count": count} for label, count in weaknesses.items()),
+            key=lambda item: -item["count"],
+        )[:5],
+        "weekly": [
+            {"week": week, "count": weekly[week]} for week in sorted(weekly)[-8:]
+        ],
+        "recent": recent,
+    }
+
+
 # --- writing results ----------------------------------------------------------
 
 

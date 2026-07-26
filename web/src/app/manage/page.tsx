@@ -190,12 +190,14 @@ export default function ManagePage() {
         </div>
 
         <div className="mt-4 flex flex-col gap-2 pt-2">
-          <Link
-            href="/review"
-            className="block rounded-xl border border-total-navy/20 px-4 py-3 text-center text-sm font-semibold text-total-navy transition hover:bg-total-navy/5"
-          >
-            Review queue
-          </Link>
+          <div className="flex justify-center gap-4 text-xs font-semibold text-total-gray">
+            <Link href="/dashboard" className="underline-offset-2 hover:underline">
+              Dashboard
+            </Link>
+            <Link href="/review" className="underline-offset-2 hover:underline">
+              Review queue
+            </Link>
+          </div>
           <Link
             href="/"
             className="pt-1 text-center text-xs font-semibold text-total-gray underline-offset-2 hover:underline"

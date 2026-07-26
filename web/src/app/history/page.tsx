@@ -44,6 +44,58 @@ const MODE_LABEL: Record<HistoryItem["mode"], string> = {
   writing: "Writing",
 };
 
+/** The bands a student has earned, oldest first — placements' IELTS band and
+ * writings' overall band on the same 0-9 scale. Practices carry no band. */
+function bandTrend(items: HistoryItem[]): { band: number; mode: HistoryItem["mode"] }[] {
+  return items
+    .map((item) => {
+      const band = item.result?.ielts_band ?? item.writing?.overall_band ?? null;
+      return band != null ? { band, mode: item.mode } : null;
+    })
+    .filter((x): x is { band: number; mode: HistoryItem["mode"] } => x !== null)
+    .reverse(); // the list arrives newest-first
+}
+
+/** A compact "your bands over time" strip. Only shown once there are two banded
+ * results — one point isn't a trend. Pure render over the already-fetched list. */
+function ProgressStrip({ items }: { items: HistoryItem[] }) {
+  const trend = bandTrend(items);
+  if (trend.length < 2) return null;
+
+  const first = trend[0].band;
+  const latest = trend[trend.length - 1].band;
+  const delta = Math.round((latest - first) * 10) / 10;
+
+  return (
+    <div className="mt-4 rounded-2xl border border-total-navy/15 p-3">
+      <div className="flex items-baseline justify-between">
+        <p className="text-xs font-bold uppercase tracking-wide text-total-gray">Your progress</p>
+        <p className="text-xs font-semibold text-total-navy-dark">
+          {delta > 0 ? `+${delta}` : delta} since your first
+        </p>
+      </div>
+      <div className="mt-2 flex h-14 items-end gap-1">
+        {trend.map((point, i) => (
+          <div key={i} className="flex flex-1 flex-col items-center gap-0.5">
+            {i === trend.length - 1 && (
+              <span className="text-[10px] font-bold tabular-nums text-total-navy">
+                {point.band}
+              </span>
+            )}
+            <div
+              className={`w-full rounded-t ${
+                i === trend.length - 1 ? "bg-total-navy" : "bg-total-navy/25"
+              }`}
+              style={{ height: `${Math.max((point.band / 9) * 44, 3)}px` }}
+              title={`${MODE_LABEL[point.mode]}: band ${point.band}`}
+            />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function HistoryRow({ item, onOpen }: { item: HistoryItem; onOpen: () => void }) {
   const scored = item.result || item.review || item.writing;
   return (
@@ -192,7 +244,9 @@ export default function HistoryPage() {
         <h1 className="text-xl font-bold text-total-navy-dark">Your history</h1>
         <p className="mt-1 text-sm text-total-gray">Every test and practice you&apos;ve done.</p>
 
-        <div className="mt-5 flex flex-1 flex-col gap-2 overflow-y-auto">
+        {items && <ProgressStrip items={items} />}
+
+        <div className="mt-4 flex flex-1 flex-col gap-2 overflow-y-auto">
           {listError && <p className="text-sm font-semibold text-red-600">{listError}</p>}
           {items && items.length === 0 && (
             <p className="text-sm text-total-gray">

@@ -474,6 +474,14 @@ def release(session_id: str, identity: TeacherIdentity) -> dict:
     return {"released": True}
 
 
+@app.get("/dashboard")
+def dashboard(identity: TeacherIdentity) -> dict:
+    """The whole-centre picture — counts, level/band distributions, common
+    weaknesses, weekly activity, recent sessions. Staff only (teacher/manager),
+    scoped to their tenant like every other read."""
+    return storage.dashboard_stats(identity.tenant_id)
+
+
 @app.get("/members")
 def members(identity: ManagerIdentity) -> list[dict]:
     """The tenant's members and their roles, for the manager screen."""
