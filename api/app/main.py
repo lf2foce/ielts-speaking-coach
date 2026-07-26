@@ -20,8 +20,9 @@ import asyncio
 import logging
 import uuid
 from contextlib import asynccontextmanager
+from typing import Annotated
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -125,11 +126,32 @@ class SessionOut(BaseModel):
     session_id: str
 
 
+# The principal a request belongs to. Until Clerk auth lands, the browser sends a
+# mock id it generates and keeps (localStorage); afterwards this header goes away
+# and the principal comes from the verified JWT instead. Either way it is stamped
+# onto the session at create (IDENTITY doc §5) — never inferred later from a name.
+PrincipalId = Annotated[str | None, Header(alias="X-Principal-Id")]
+
+
 @app.post("/sessions", response_model=SessionOut)
-def create_session(candidate: CandidateIn) -> SessionOut:
+def create_session(candidate: CandidateIn, principal_id: PrincipalId = None) -> SessionOut:
     session_id = uuid.uuid4().hex
-    storage.create_session(session_id, candidate.model_dump(), mode="placement")
+    storage.create_session(
+        session_id, candidate.model_dump(), mode="placement", principal_id=principal_id
+    )
     return SessionOut(session_id=session_id)
+
+
+@app.get("/history")
+def history(principal_id: PrincipalId = None) -> list[dict]:
+    """A principal's past sessions with their outcomes, newest first.
+
+    Mock-principal for now (see the header note above); the shape doesn't change
+    when the real principal arrives from Clerk.
+    """
+    if not principal_id:
+        raise HTTPException(400, "X-Principal-Id header is required")
+    return storage.list_history(principal_id)
 
 
 @app.post("/voice-token")
@@ -147,14 +169,15 @@ async def voice_token() -> dict:
 
 
 @app.post("/practice/sessions", response_model=SessionOut)
-def create_practice_session() -> SessionOut:
+def create_practice_session(principal_id: PrincipalId = None) -> SessionOut:
     """Start a practice conversation.
 
     No candidate details: practice places nobody, so there is no reason to hold a
-    name and email against the recording.
+    name and email against the recording. It's still stamped with the principal so
+    it shows up in that learner's history.
     """
     session_id = uuid.uuid4().hex
-    storage.create_session(session_id, {}, mode="practice")
+    storage.create_session(session_id, {}, mode="practice", principal_id=principal_id)
     return SessionOut(session_id=session_id)
 
 

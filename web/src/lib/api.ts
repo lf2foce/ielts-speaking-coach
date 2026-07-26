@@ -1,6 +1,15 @@
 import type { CandidateInfo } from "@/components/test-steps/welcome-step";
+import { getMockPrincipalId } from "@/lib/principal";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8000";
+
+/** Identifies the caller to the API. A mock id for now; the Clerk JWT later. Sent
+ * on anything that creates a session or reads a history, so the work is stamped
+ * to — and listed for — the right person. */
+function principalHeader(): Record<string, string> {
+  const id = getMockPrincipalId();
+  return id ? { "X-Principal-Id": id } : {};
+}
 
 export interface Evidence {
   indicator: string;
@@ -67,9 +76,44 @@ export async function fetchVoiceToken(): Promise<{ token: string; model: string 
 }
 
 export async function createPracticeSession(): Promise<string> {
-  const res = await fetch(`${API_BASE}/practice/sessions`, { method: "POST" });
+  const res = await fetch(`${API_BASE}/practice/sessions`, {
+    method: "POST",
+    headers: principalHeader(),
+  });
   if (!res.ok) throw new Error(`Couldn't start the conversation (${res.status})`);
   return (await res.json()).session_id as string;
+}
+
+export interface HistoryItem {
+  session_id: string;
+  mode: "placement" | "practice";
+  created_at: string;
+  status: string;
+  result?: {
+    pathways_total: number;
+    pathways_level: string;
+    ielts_band: number | null;
+    held: boolean;
+  };
+  review?: { summary: string };
+}
+
+export async function fetchHistory(): Promise<HistoryItem[]> {
+  const res = await fetch(`${API_BASE}/history`, { headers: principalHeader() });
+  if (!res.ok) throw new Error(`Couldn't load your history (${res.status})`);
+  return res.json();
+}
+
+export async function getResult(sessionId: string): Promise<ScoreResult> {
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/result`);
+  if (!res.ok) throw new Error(`Couldn't load that result (${res.status})`);
+  return res.json();
+}
+
+export async function getReview(sessionId: string): Promise<PracticeReview> {
+  const res = await fetch(`${API_BASE}/practice/${sessionId}/review`, { method: "GET" });
+  if (!res.ok) throw new Error(`Couldn't load that review (${res.status})`);
+  return res.json();
 }
 
 /** Reviewing means transcribing the whole conversation, measuring it and
@@ -100,7 +144,7 @@ export async function reviewPractice(sessionId: string): Promise<PracticeReview>
 export async function createSession(candidate: CandidateInfo): Promise<string> {
   const res = await fetch(`${API_BASE}/sessions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...principalHeader() },
     body: JSON.stringify({
       full_name: candidate.fullName,
       email: candidate.email,

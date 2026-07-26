@@ -51,7 +51,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     status       text NOT NULL DEFAULT 'collecting',
     -- 'placement' is the five-part test that decides a class; 'practice' is a
     -- free conversation that decides nothing. Stored together, never confused.
-    mode         text NOT NULL DEFAULT 'placement'
+    mode         text NOT NULL DEFAULT 'placement',
+    -- Who this session belongs to — stamped at create (IDENTITY doc §5). Until
+    -- Clerk auth lands this is a mock id the browser generates and keeps; then it
+    -- becomes the verified principal (clerk_user_id). Nullable only for that
+    -- pre-auth window; the real thing is NOT NULL.
+    principal_id text
 );
 
 CREATE TABLE IF NOT EXISTS parts (
@@ -101,6 +106,15 @@ def init() -> None:
         raise RuntimeError("DATABASE_URL is not set — copy api/.env.example to api/.env")
     with connect() as conn:
         conn.execute(SCHEMA)
+        # For a database created before principal_id existed. Postgres's
+        # ADD COLUMN IF NOT EXISTS makes this idempotent; a real migration tool
+        # takes over once the schema starts moving in earnest (IDENTITY doc). The
+        # index comes after, so it never references a column that isn't there yet.
+        conn.execute("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS principal_id text")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS sessions_principal_idx "
+            "ON sessions (principal_id, created_at DESC)"
+        )
 
 
 @contextmanager
@@ -123,13 +137,52 @@ def _now() -> datetime:
 # --- sessions -----------------------------------------------------------------
 
 
-def create_session(session_id: str, candidate: dict, mode: str = "placement") -> None:
+def create_session(
+    session_id: str, candidate: dict, mode: str = "placement", principal_id: str | None = None
+) -> None:
     with connect() as conn:
         conn.execute(
-            """INSERT INTO sessions (id, created_at, candidate, status, mode)
-               VALUES (%s, %s, %s, %s, %s)""",
-            (session_id, _now(), Jsonb(candidate), "collecting", mode),
+            """INSERT INTO sessions (id, created_at, candidate, status, mode, principal_id)
+               VALUES (%s, %s, %s, %s, %s, %s)""",
+            (session_id, _now(), Jsonb(candidate), "collecting", mode, principal_id),
         )
+
+
+def list_history(principal_id: str) -> list[dict]:
+    """A principal's past sessions, newest first, each with a one-line summary of
+    its outcome — the score for a placement, the coaching summary for practice."""
+    with connect() as conn:
+        rows = conn.execute(
+            """SELECT s.id, s.mode, s.created_at, s.status,
+                      r.pathways, r.ielts, r.held,
+                      rv.coaching
+               FROM sessions s
+               LEFT JOIN results r ON r.session_id = s.id
+               LEFT JOIN reviews rv ON rv.session_id = s.id
+               WHERE s.principal_id = %s
+               ORDER BY s.created_at DESC""",
+            (principal_id,),
+        ).fetchall()
+
+    history = []
+    for row in rows:
+        item = {
+            "session_id": row["id"],
+            "mode": row["mode"],
+            "created_at": row["created_at"].isoformat(),
+            "status": row["status"],
+        }
+        if row["pathways"]:  # a scored placement
+            item["result"] = {
+                "pathways_total": row["pathways"].get("total"),
+                "pathways_level": row["pathways"].get("level"),
+                "ielts_band": (row["ielts"] or {}).get("overall_band"),
+                "held": row["held"],
+            }
+        if row["coaching"]:  # a reviewed practice
+            item["review"] = {"summary": row["coaching"].get("summary")}
+        history.append(item)
+    return history
 
 
 def session_exists(session_id: str) -> bool:
