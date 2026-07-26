@@ -17,9 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
-import subprocess
-import tempfile
 from pathlib import Path
 
 from google import genai
@@ -49,28 +46,13 @@ def client() -> genai.Client:
     return _client
 
 
-def _transcode(source: Path) -> bytes:
-    """Gemini rejects the webm/opus a browser records, so normalise to WAV."""
-    if shutil.which("ffmpeg") is None:
-        raise RuntimeError("ffmpeg is required to transcode browser audio but was not found")
-
-    with tempfile.TemporaryDirectory() as tmp:
-        target = Path(tmp) / "audio.wav"
-        subprocess.run(
-            [
-                "ffmpeg", "-hide_banner", "-loglevel", "error",
-                "-i", str(source),
-                "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-                str(target),
-            ],
-            check=True,
-        )
-        return target.read_bytes()
-
-
 async def _audio_part(audio_path: Path) -> types.Part:
-    # ffmpeg is blocking, so it goes to a thread; the Gemini call itself does not.
-    audio_bytes = await asyncio.to_thread(_transcode, audio_path)
+    # The stored file is already 16 kHz mono WAV — exactly what Gemini accepts —
+    # because storage.py is the single writer and always produces that format. So
+    # it's sent as-is; re-transcoding it (to the same format) was pure waste, two
+    # ffmpeg runs per part per Gemini call. That also means this module no longer
+    # touches ffmpeg at all — only storage.py decodes the browser's audio.
+    audio_bytes = await asyncio.to_thread(audio_path.read_bytes)
     return types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav")
 
 

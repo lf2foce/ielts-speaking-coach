@@ -1,7 +1,7 @@
 [project]
 name = "total-speaking-api"
 version = "0.1.0"
-description = "TOTAL Speaking Placement — Part 2 examiner, evidence pack, dual-grader scoring"
+description = "TOTAL Speaking Placement — evidence pack, dual-grader scoring, practice coaching"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
@@ -23,3 +23,12 @@ webrtc = ["pipecat-ai[google,silero,webrtc]>=1.5.0"]
 
 [tool.ruff]
 line-length = 100
+
+[tool.ruff.lint]
+# Deliberate choices, documented so `ruff check` stays clean rather than nagging
+# on patterns we mean.
+ignore = [
+    "B008",   # FastAPI's File()/Form() in argument defaults IS the idiomatic pattern
+    "UP017",  # we use datetime.now(timezone.utc) consistently, not the UTC alias
+    "ISC004", # the flagged strings are deliberate multi-line literals, not missing commas
+]

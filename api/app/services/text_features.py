@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass
+from itertools import pairwise
 
 # Spec §2.2 filler ratio. Kept explicit rather than clever: a hand-checkable
 # list beats a regex nobody can audit when a score is challenged.
@@ -57,7 +58,7 @@ def _words(transcript: str) -> list[str]:
 
 
 def _immediate_repetitions(words: list[str]) -> int:
-    return sum(1 for a, b in zip(words, words[1:]) if a == b)
+    return sum(1 for a, b in pairwise(words) if a == b)
 
 
 def extract(transcript: str, *, duration_s: float, speech_s: float) -> TextFeatures:

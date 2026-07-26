@@ -35,8 +35,8 @@ from app.config import (
     STORAGE_DIR,
 )
 from app.services import coaching as coaching_service
-from app.services import voice_token as voice_token_service
 from app.services import gemini, pipeline, storage
+from app.services import voice_token as voice_token_service
 
 # Without this the app's own INFO lines are swallowed (the root logger defaults
 # to WARNING), leaving only pipecat's loguru output — so a bot that silently

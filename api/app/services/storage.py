@@ -191,6 +191,7 @@ def _decode_pcm(chunk: bytes, tmp_dir: Path, index: int) -> bytes | None:
             str(decoded),
         ],
         capture_output=True,
+        check=False,  # a bad clip is expected; we handle it below, not by raising
     )
     if result.returncode != 0 or not decoded.exists():
         logger.warning(
