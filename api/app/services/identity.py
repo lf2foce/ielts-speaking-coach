@@ -6,10 +6,25 @@ verify-and-resolve seam that sits in front of the endpoints:
 - A **signed-in** caller sends ``Authorization: Bearer <clerk session jwt>``. We
   verify it against Clerk's PUBLIC JWKS (RS256) — pinning the issuer we trust and
   checking the token's ``azp`` against our allow-list — then map its ``sub`` to a
-  ``principals`` row (created on first sight) and ensure a membership.
+  ``principals`` row (created on first sight), redeem any invites addressed to the
+  token's verified email, and resolve which tenant they are acting in (below).
 - A **guest** sends ``X-Guest-Id: guest_<uuid>``. No token, no row; the id is
-  stamped straight onto their sessions and *is* their identity.
+  stamped straight onto their sessions and *is* their identity. Guests always act
+  in the default centre.
 - Neither → **anonymous** (``None``), which the required-identity endpoints 401.
+
+**Tenant resolution (MULTI-CENTRE doc §4):** the caller's tenant comes from their
+memberships, not a constant. ``X-Tenant-Id`` picks the active tenant when they
+belong to several — it must name a tenant they are actually a member of
+(fail-closed 403 otherwise, so a stale switcher never silently reads the wrong
+centre's data). Without the header they act in their first (oldest) membership;
+with no membership at all they are enrolled into the default centre as a student,
+exactly as before multi-centre existed — so old clients (the mobile app sends no
+tenant header) keep working unchanged.
+
+The caller's **role rides on the Identity**, read fresh from the DB on every
+request — there is no cached claim to go stale when a manager changes someone's
+role (MULTI-CENTRE doc §5 rule 2).
 
 A malformed or expired bearer token is treated as anonymous, not an error: a stale
 token then falls back to whatever ``X-Guest-Id`` is present rather than hard-failing
@@ -27,8 +42,9 @@ import jwt
 from fastapi import Depends, Header, HTTPException
 from jwt import PyJWKClient
 
-from app.config import CLERK_AUTHORIZED_PARTIES, CLERK_ISSUER
+from app.config import CLERK_AUTHORIZED_PARTIES, CLERK_ISSUER, PLATFORM_ADMIN_CLERK_IDS
 from app.services import storage
+from app.services.roles import ROLE_HIERARCHY, role_rank
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +56,12 @@ class Identity:
     principal_id: str
     tenant_id: str
     is_guest: bool
+    # The caller's role in tenant_id, fresh from memberships this request.
+    # None for a guest (a guest is only ever an owner of their own sessions).
+    role: str | None = None
+    # Platform tier (MULTI-CENTRE doc §4): the SaaS operator, allowlisted by
+    # clerk_user_id in config — NOT a rung on any tenant's ladder.
+    is_platform_admin: bool = False
 
 
 class _ClerkVerifier:
@@ -89,10 +111,60 @@ def _bearer_token(authorization: str | None) -> str | None:
     return None
 
 
+async def _resolve_signed_in(
+    claims: dict, x_user_email: str | None, x_tenant_id: str | None
+) -> Identity:
+    """A verified caller → their principal, active tenant, and role there."""
+    # Email is a display label for the manager screen — prefer the token's own
+    # claim (authoritative, if the instance is configured to include it), else
+    # the client-sent header. Identity is `sub`, never the email.
+    email = claims.get("email") or x_user_email
+    principal_id = await storage.find_or_create_principal(claims["sub"], email)
+
+    # Invites redeem ONLY against the JWT's own email claim — X-User-Email is
+    # client-controlled, and honouring it would let any signed-in user claim
+    # someone else's teacher/owner invite by spoofing a header. If the Clerk
+    # instance doesn't put `email` in the session token, invites simply stay
+    # pending (see DEPLOYMENT doc for the one-toggle fix).
+    if claims.get("email"):
+        redeemed = await storage.redeem_invites(principal_id, claims["email"])
+        if redeemed:
+            logger.info("Redeemed %d invite(s) for principal %s", redeemed, principal_id)
+
+    memberships = await storage.list_memberships(principal_id)
+
+    if x_tenant_id:
+        # An explicit active tenant must be one of THEIR tenants — fail closed.
+        # A stale header (e.g. removed from a centre) is a 403 the client heals
+        # by clearing its stored choice, never a silent read of the wrong centre.
+        for membership in memberships:
+            if membership["tenant_id"] == x_tenant_id:
+                active = membership
+                break
+        else:
+            raise HTTPException(403, "You are not a member of that centre.")
+    elif memberships:
+        active = memberships[0]  # oldest membership — their first centre
+    else:
+        # Centreless sign-up: enrol into the default centre as a student, as
+        # before multi-centre. (Personal tenants are the later B2C shape.)
+        await storage.ensure_membership(principal_id, storage.DEFAULT_TENANT_ID, "student")
+        active = {"tenant_id": storage.DEFAULT_TENANT_ID, "role": "student"}
+
+    return Identity(
+        principal_id,
+        active["tenant_id"],
+        is_guest=False,
+        role=active["role"],
+        is_platform_admin=claims["sub"] in PLATFORM_ADMIN_CLERK_IDS,
+    )
+
+
 async def resolve_identity(
     authorization: Annotated[str | None, Header()] = None,
     x_guest_id: Annotated[str | None, Header(alias="X-Guest-Id")] = None,
     x_user_email: Annotated[str | None, Header(alias="X-User-Email")] = None,
+    x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-Id")] = None,
 ) -> Identity | None:
     """The base dependency: resolve the caller to an Identity, or None if anonymous."""
     token = _bearer_token(authorization)
@@ -104,13 +176,7 @@ async def resolve_identity(
         except Exception as exc:  # noqa: BLE001 — any verify failure means "not signed in"
             logger.info("Rejected a bearer token, treating caller as anonymous: %s", exc)
         else:
-            # Email is a display label for the manager screen — prefer the token's
-            # own claim (authoritative, if the instance is configured to include it),
-            # else the client-sent header. Identity is `sub`, never the email.
-            email = claims.get("email") or x_user_email
-            principal_id = await storage.find_or_create_principal(claims["sub"], email)
-            await storage.ensure_membership(principal_id, storage.DEFAULT_TENANT_ID, "student")
-            return Identity(principal_id, storage.DEFAULT_TENANT_ID, is_guest=False)
+            return await _resolve_signed_in(claims, x_user_email, x_tenant_id)
 
     if x_guest_id:
         return Identity(x_guest_id, storage.DEFAULT_TENANT_ID, is_guest=True)
@@ -134,30 +200,30 @@ def require_signed_in(
     return identity
 
 
-# Roles that may review and release held results. Flat, per IDENTITY doc §6 — a
-# 'manager' is a superset of a 'teacher' for now; the split matters when the
-# manager-only actions (rubrics, seats) arrive.
-_REVIEWER_ROLES = ("teacher", "manager")
+def require_min_role(min_role: str):
+    """Guard factory for the ONE role ladder (MULTI-CENTRE doc §2): a signed-in
+    caller whose role in their active tenant ranks at or above `min_role`.
+
+    The ladder is ranked, so `require_min_role("teacher")` admits teachers,
+    managers, and owners alike — no scattered role tuples to keep in sync.
+    """
+    min_rank = ROLE_HIERARCHY[min_role]  # KeyError at import time = a typo, not a 500
+
+    def guard(identity: Annotated[Identity, Depends(require_signed_in)]) -> Identity:
+        if role_rank(identity.role) < min_rank:
+            raise HTTPException(403, f"This needs {min_role} access at your centre.")
+        return identity
+
+    return guard
 
 
-async def require_teacher(
+def require_platform_admin(
     identity: Annotated[Identity, Depends(require_signed_in)],
 ) -> Identity:
-    """The two-step check (IDENTITY doc §6): a signed-in principal (tenant scope is
-    implicit — they act in their own tenant), then a reviewer role within it."""
-    role = await storage.membership_role(identity.principal_id, identity.tenant_id)
-    if role not in _REVIEWER_ROLES:
-        raise HTTPException(403, "Reviewer access only.")
-    return identity
-
-
-async def require_manager(
-    identity: Annotated[Identity, Depends(require_signed_in)],
-) -> Identity:
-    """Manages the tenant's members and roles — 'manager' or 'owner' only."""
-    role = await storage.membership_role(identity.principal_id, identity.tenant_id)
-    if role not in ("manager", "owner"):
-        raise HTTPException(403, "Manager access only.")
+    """The SaaS operator — entirely outside the tenant ladder. Allowlisted by
+    clerk_user_id in config; nobody else, whatever their tenant role."""
+    if not identity.is_platform_admin:
+        raise HTTPException(403, "Platform operator access only.")
     return identity
 
 
@@ -165,5 +231,6 @@ async def require_manager(
 OptionalIdentity = Annotated[Identity | None, Depends(resolve_identity)]
 RequiredIdentity = Annotated[Identity, Depends(identity_required)]
 SignedInIdentity = Annotated[Identity, Depends(require_signed_in)]
-TeacherIdentity = Annotated[Identity, Depends(require_teacher)]
-ManagerIdentity = Annotated[Identity, Depends(require_manager)]
+TeacherIdentity = Annotated[Identity, Depends(require_min_role("teacher"))]
+ManagerIdentity = Annotated[Identity, Depends(require_min_role("manager"))]
+PlatformAdminIdentity = Annotated[Identity, Depends(require_platform_admin)]

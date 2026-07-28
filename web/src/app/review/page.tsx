@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { SignInButton, useAuth } from "@clerk/nextjs";
 import { Logo, PrimaryButton, Shell } from "@/components/total/shell";
+import { TenantSwitcher } from "@/components/total/tenant-switcher";
 import {
   NotAReviewerError,
   fetchParts,
@@ -363,6 +364,7 @@ export default function ReviewPage() {
     <Shell>
       <div className="flex flex-1 flex-col">
         <Logo />
+        <TenantSwitcher />
         <h1 className="text-xl font-bold text-total-navy-dark">Review queue</h1>
         <p className="mt-1 text-sm text-total-gray">
           Results held for a teacher to confirm before they reach the student.

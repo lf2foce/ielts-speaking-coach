@@ -79,6 +79,17 @@ CLERK_AUTHORIZED_PARTIES = [
     if party.strip()
 ]
 
+# The platform tier (MULTI-CENTRE doc §4): who operates the SaaS itself —
+# onboards centres, sees every tenant. An allowlist of Clerk user ids (the JWT's
+# `sub`, e.g. "user_2ab…"), comma-separated. Anchored on clerk_user_id, NOT
+# email: emails change and alias, and a privilege check must sit on the durable
+# key. Empty = no platform admin, and the /platform routes 403 for everyone.
+PLATFORM_ADMIN_CLERK_IDS = [
+    admin.strip()
+    for admin in os.getenv("PLATFORM_ADMIN_CLERK_IDS", "").split(",")
+    if admin.strip()
+]
+
 # Audio-quality floors (spec §6 hold triggers). Deliberately lenient for v1 —
 # tune against real recordings before these gate anything for real.
 MIN_SNR_DB = 10.0

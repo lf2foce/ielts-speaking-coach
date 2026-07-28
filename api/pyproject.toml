@@ -28,6 +28,11 @@ dependencies = [
     "pypdf>=5.0",
 ]
 
+[dependency-groups]
+# Test tooling only. httpx (the TestClient's engine) already comes with
+# fastapi[standard], so pytest is the only extra.
+dev = ["pytest>=8"]
+
 [project.optional-dependencies]
 # The server-side WebRTC implementation of the live conversations, kept but
 # unplugged — see app/_parked_pipecat/README.md for why, and for the five things
@@ -35,6 +40,10 @@ dependencies = [
 # (aiortc) and an ONNX runtime (Silero VAD) and takes the service from ~63 MB to
 # ~650 MB, which is exactly why it is not a default.
 webrtc = ["pipecat-ai[google,silero,webrtc]>=1.5.0"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100

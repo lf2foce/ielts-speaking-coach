@@ -45,6 +45,7 @@ from psycopg_pool import AsyncConnectionPool
 from vercel import blob
 
 from app.config import BLOB_READ_WRITE_TOKEN, DATABASE_URL
+from app.services.roles import ROLE_HIERARCHY, role_rank
 
 logger = logging.getLogger(__name__)
 
@@ -156,13 +157,29 @@ CREATE TABLE IF NOT EXISTS tenants (
 );
 
 -- A principal's role within one tenant. One role per person per tenant. Flat by
--- design (IDENTITY doc §6) — a permissions table is the later runway.
+-- design (IDENTITY doc §6) — a permissions table is the later runway. The role
+-- CHECK constraint is added in init(), generated from the code ladder so the two
+-- can never drift.
 CREATE TABLE IF NOT EXISTS memberships (
     principal_id uuid NOT NULL REFERENCES principals(id),
     tenant_id    uuid NOT NULL REFERENCES tenants(id),
-    role         text NOT NULL,           -- 'student' | 'teacher' | 'manager' | 'owner'
+    role         text NOT NULL,           -- one rung of roles.ROLE_HIERARCHY
     created_at   timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (principal_id, tenant_id)
+);
+
+-- An invitation into a tenant, redeemed on sign-in by email match and anchored
+-- to the principal forever after (email = bootstrap only, MULTI-CENTRE doc §4).
+-- Deliberately queryable across tenants: redemption happens at sign-in, when
+-- there is no tenant context yet.
+CREATE TABLE IF NOT EXISTS pending_invites (
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id   uuid NOT NULL REFERENCES tenants(id),
+    email       text NOT NULL,            -- lowercased at write
+    role        text NOT NULL,            -- one rung of roles.ROLE_HIERARCHY
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    redeemed_at timestamptz,
+    redeemed_by uuid REFERENCES principals(id)
 );
 """
 
@@ -244,6 +261,27 @@ async def init() -> None:
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS sessions_principal_idx "
             "ON sessions (principal_id, created_at DESC)"
+        )
+        # The role CHECK constraints, generated from the ONE ladder in roles.py so
+        # DB and code can never disagree (MULTI-CENTRE doc §2: ladder + CHECK +
+        # validators move together). Drop-and-recreate keeps this idempotent AND
+        # picks up a new rung on the next boot after the code ladder gains one.
+        allowed_roles = ", ".join(f"'{role}'" for role in ROLE_HIERARCHY)
+        for table in ("memberships", "pending_invites"):
+            await conn.execute(f"ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {table}_role_check")
+            await conn.execute(
+                f"ALTER TABLE {table} ADD CONSTRAINT {table}_role_check "
+                f"CHECK (role IN ({allowed_roles}))"
+            )
+        # One OPEN invite per (tenant, email); redeemed ones stay as history.
+        await conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS pending_invites_open_idx "
+            "ON pending_invites (tenant_id, email) WHERE redeemed_at IS NULL"
+        )
+        # Redemption looks up open invites by email alone (sign-in has no tenant).
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS pending_invites_email_idx "
+            "ON pending_invites (email) WHERE redeemed_at IS NULL"
         )
 
 
@@ -419,6 +457,162 @@ async def set_member_role(principal_id: str, tenant_id: str, role: str) -> bool:
             (role, principal_id, tenant_id),
         )
         return cur.rowcount > 0
+
+
+async def list_memberships(principal_id: str) -> list[dict]:
+    """Every tenant a principal belongs to, with the tenant's name and kind — the
+    basis for active-tenant resolution and the /me payload. Oldest-first, so
+    "their first centre" is a deterministic default when no tenant is asked for."""
+    async with connect() as conn:
+        cur = await conn.execute(
+            """SELECT m.tenant_id, m.role, m.created_at, t.name, t.kind
+               FROM memberships m JOIN tenants t ON t.id = m.tenant_id
+               WHERE m.principal_id = %s
+               ORDER BY m.created_at, m.tenant_id""",
+            (principal_id,),
+        )
+        rows = await cur.fetchall()
+    return [
+        {
+            "tenant_id": str(row["tenant_id"]),
+            "role": row["role"],
+            "name": row["name"],
+            "kind": row["kind"],
+        }
+        for row in rows
+    ]
+
+
+# --- tenants & invites (multi-centre) ------------------------------------------
+
+
+async def create_tenant(name: str, kind: str = "centre") -> str:
+    """A new tenant (centre). Membership comes separately — the platform endpoint
+    pairs this with an owner invite in the same call, so no memberless-tenant
+    footgun (MULTI-CENTRE doc §4)."""
+    async with connect() as conn:
+        cur = await conn.execute(
+            "INSERT INTO tenants (kind, name) VALUES (%s, %s) RETURNING id",
+            (kind, name),
+        )
+        row = await cur.fetchone()
+    return str(row["id"])
+
+
+async def list_tenants() -> list[dict]:
+    """Every tenant with a member count and open-invite count — the platform
+    operator's view. Cross-tenant by design; only the super-admin reads it."""
+    async with connect() as conn:
+        cur = await conn.execute(
+            """SELECT t.id, t.kind, t.name, t.created_at,
+                      (SELECT count(*) FROM memberships m WHERE m.tenant_id = t.id) AS members,
+                      (SELECT count(*) FROM pending_invites i
+                        WHERE i.tenant_id = t.id AND i.redeemed_at IS NULL) AS open_invites
+               FROM tenants t
+               ORDER BY t.created_at""",
+        )
+        rows = await cur.fetchall()
+    return [
+        {
+            "tenant_id": str(row["id"]),
+            "kind": row["kind"],
+            "name": row["name"],
+            "created_at": row["created_at"].isoformat(),
+            "members": row["members"],
+            "open_invites": row["open_invites"],
+        }
+        for row in rows
+    ]
+
+
+async def create_invite(tenant_id: str, email: str, role: str) -> str:
+    """An open invitation into a tenant. One open invite per (tenant, email) —
+    re-inviting the same address just updates the intended role."""
+    async with connect() as conn:
+        cur = await conn.execute(
+            """INSERT INTO pending_invites (tenant_id, email, role)
+               VALUES (%s, %s, %s)
+               ON CONFLICT (tenant_id, email) WHERE redeemed_at IS NULL
+                 DO UPDATE SET role = excluded.role, created_at = now()
+               RETURNING id""",
+            (tenant_id, email.strip().lower(), role),
+        )
+        row = await cur.fetchone()
+    return str(row["id"])
+
+
+async def list_invites(tenant_id: str) -> list[dict]:
+    """A tenant's open invites, for the manage screen."""
+    async with connect() as conn:
+        cur = await conn.execute(
+            """SELECT id, email, role, created_at FROM pending_invites
+               WHERE tenant_id = %s AND redeemed_at IS NULL
+               ORDER BY created_at DESC""",
+            (tenant_id,),
+        )
+        rows = await cur.fetchall()
+    return [
+        {
+            "invite_id": str(row["id"]),
+            "email": row["email"],
+            "role": row["role"],
+            "created_at": row["created_at"].isoformat(),
+        }
+        for row in rows
+    ]
+
+
+async def delete_invite(invite_id: str, tenant_id: str) -> bool:
+    """Revoke an open invite. Tenant-scoped, so a manager can never revoke another
+    centre's invite even with a guessed id."""
+    async with connect() as conn:
+        cur = await conn.execute(
+            "DELETE FROM pending_invites WHERE id = %s AND tenant_id = %s AND redeemed_at IS NULL",
+            (invite_id, tenant_id),
+        )
+        return cur.rowcount > 0
+
+
+async def redeem_invites(principal_id: str, email: str) -> int:
+    """Turn every open invite for a VERIFIED email into a membership; returns how
+    many redeemed. Called at sign-in resolution — the email must come from the
+    JWT's own claim, never a client-sent header, or any signed-in user could
+    claim someone else's invite by spoofing the header.
+
+    Rank-aware: an invite can raise an existing membership's role, never lower
+    it — so a stray student-invite doesn't demote a manager. One transaction, so
+    a membership is never created without its invite being marked redeemed.
+    """
+    normalized = email.strip().lower()
+    async with connect() as conn:
+        cur = await conn.execute(
+            """SELECT id, tenant_id, role FROM pending_invites
+               WHERE email = %s AND redeemed_at IS NULL""",
+            (normalized,),
+        )
+        invites = await cur.fetchall()
+        for invite in invites:
+            cur = await conn.execute(
+                "SELECT role FROM memberships WHERE principal_id = %s AND tenant_id = %s",
+                (principal_id, invite["tenant_id"]),
+            )
+            existing = await cur.fetchone()
+            if existing is None:
+                await conn.execute(
+                    """INSERT INTO memberships (principal_id, tenant_id, role)
+                       VALUES (%s, %s, %s)""",
+                    (principal_id, invite["tenant_id"], invite["role"]),
+                )
+            elif role_rank(invite["role"]) > role_rank(existing["role"]):
+                await conn.execute(
+                    "UPDATE memberships SET role = %s WHERE principal_id = %s AND tenant_id = %s",
+                    (invite["role"], principal_id, invite["tenant_id"]),
+                )
+            await conn.execute(
+                "UPDATE pending_invites SET redeemed_at = now(), redeemed_by = %s WHERE id = %s",
+                (principal_id, invite["id"]),
+            )
+    return len(invites)
 
 
 async def claim_guest_sessions(guest_id: str, principal_id: str, tenant_id: str) -> int:
@@ -644,8 +838,13 @@ async def save_result(
 
 async def get_result(session_id: str) -> dict | None:
     async with connect() as conn:
+        # candidate rides along for the report header (typed-in display name —
+        # never identity, which is the session's principal_id).
         cur = await conn.execute(
-            "SELECT * FROM results WHERE session_id = %s", (session_id,)
+            """SELECT r.*, s.candidate FROM results r
+               JOIN sessions s ON s.id = r.session_id
+               WHERE r.session_id = %s""",
+            (session_id,),
         )
         row = await cur.fetchone()
     if row is None:
@@ -910,7 +1109,10 @@ async def save_writing_result(
 async def get_writing_result(session_id: str) -> dict | None:
     async with connect() as conn:
         cur = await conn.execute(
-            "SELECT * FROM writing_results WHERE session_id = %s", (session_id,)
+            """SELECT w.*, s.candidate FROM writing_results w
+               JOIN sessions s ON s.id = w.session_id
+               WHERE w.session_id = %s""",
+            (session_id,),
         )
         row = await cur.fetchone()
     if row is None:

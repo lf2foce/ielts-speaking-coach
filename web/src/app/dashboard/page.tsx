@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { SignInButton, useAuth } from "@clerk/nextjs";
 import { Logo, PrimaryButton, Shell } from "@/components/total/shell";
+import { TenantSwitcher } from "@/components/total/tenant-switcher";
 import { NotAReviewerError, fetchDashboard, type DashboardStats } from "@/lib/api";
 import { useAuthHeaders } from "@/lib/auth-headers";
 
@@ -127,6 +128,7 @@ export default function DashboardPage() {
     <Shell>
       <div className="flex flex-1 flex-col overflow-y-auto">
         <Logo />
+        <TenantSwitcher />
         <h1 className="text-xl font-bold text-total-navy-dark">Centre dashboard</h1>
 
         {error && <p className="mt-3 text-sm font-semibold text-red-600">{error}</p>}

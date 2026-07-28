@@ -40,10 +40,12 @@ from app.services import voice_token as voice_token_service
 from app.services.identity import (
     Identity,
     ManagerIdentity,
+    PlatformAdminIdentity,
     RequiredIdentity,
     SignedInIdentity,
     TeacherIdentity,
 )
+from app.services.roles import ASSIGNABLE_ROLES, ROLE_HIERARCHY, role_rank
 
 # Without this the app's own INFO lines are swallowed (the root logger defaults
 # to WARNING), leaving only pipecat's loguru output — so a bot that silently
@@ -149,9 +151,14 @@ class RoleIn(BaseModel):
     role: str
 
 
-# Roles a manager may assign. 'owner' is the personal-tenant self-role and isn't
-# handed out here; a centre tops out at 'manager'.
-ASSIGNABLE_ROLES = ("student", "teacher", "manager")
+class InviteIn(BaseModel):
+    email: str
+    role: str
+
+
+class CentreIn(BaseModel):
+    name: str
+    owner_email: str
 
 
 @app.post("/sessions", response_model=SessionOut)
@@ -235,8 +242,14 @@ def _guard_grading_budget(key_owner: str, request: Request) -> None:
 
 
 async def _require_can_read(session_id: str, identity: Identity) -> None:
-    """Who may read a session's result/review: its owner, or a teacher/manager of
-    the tenant that owns it (IDENTITY doc §6). A guest is only ever an owner."""
+    """Who may read a session's result/review: its owner, or a teacher-or-above of
+    the tenant that owns it (IDENTITY doc §6). A guest is only ever an owner.
+
+    The role check reads the ladder rank of the caller's role in their ACTIVE
+    tenant (fresh on the Identity this request) — and the session must belong to
+    that same tenant, so a teacher at centre A never reads centre B's sessions
+    however many memberships they hold.
+    """
     info = await storage.session_identity(session_id)
     if info is None:
         raise HTTPException(404, "Unknown session")
@@ -245,11 +258,33 @@ async def _require_can_read(session_id: str, identity: Identity) -> None:
     if (
         not identity.is_guest
         and info["tenant_id"] == identity.tenant_id
-        and await storage.membership_role(identity.principal_id, identity.tenant_id)
-        in ("teacher", "manager")
+        and role_rank(identity.role) >= ROLE_HIERARCHY["teacher"]
     ):
         return  # a reviewer of this session's tenant
     raise HTTPException(403, "This isn't your session.")
+
+
+@app.get("/me")
+async def me(identity: RequiredIdentity) -> dict:
+    """Who am I, where am I acting, and what may I do there — fetched by the UI
+    independently of page data, so a data error can never hide a permission the
+    caller has (MULTI-CENTRE doc §5 rule 3). Also the tenant switcher's source:
+    every membership, with the active one marked.
+    """
+    memberships = (
+        [] if identity.is_guest else await storage.list_memberships(identity.principal_id)
+    )
+    active = next(
+        (m for m in memberships if m["tenant_id"] == identity.tenant_id),
+        {"tenant_id": identity.tenant_id, "role": identity.role, "name": None, "kind": None},
+    )
+    return {
+        "principal_id": identity.principal_id,
+        "is_guest": identity.is_guest,
+        "is_platform_admin": identity.is_platform_admin,
+        "tenant": active,
+        "memberships": memberships,
+    }
 
 
 @app.post("/voice-token")
@@ -538,13 +573,88 @@ async def members(identity: ManagerIdentity) -> list[dict]:
 async def set_member_role(principal_id: str, body: RoleIn, identity: ManagerIdentity) -> dict:
     """Change a member's role within the manager's tenant.
 
-    A manager can't change their OWN role here — that both prevents self-lockout
-    and stops a sole manager demoting themselves with no one left to manage.
+    Three rules: only in-app assignable roles ('owner' comes from provisioning,
+    never a role edit); never your OWN role (prevents self-lockout, and a sole
+    manager can't strand the tenant); and never someone who OUTRANKS you (a
+    manager can't demote the owner).
     """
     if body.role not in ASSIGNABLE_ROLES:
         raise HTTPException(400, f"Role must be one of {', '.join(ASSIGNABLE_ROLES)}.")
     if principal_id == identity.principal_id:
         raise HTTPException(403, "You can't change your own role.")
+    current = await storage.membership_role(principal_id, identity.tenant_id)
+    if current is None:
+        raise HTTPException(404, "No such member in your centre.")
+    if role_rank(current) > role_rank(identity.role):
+        raise HTTPException(403, "You can't change the role of someone above you.")
     if not await storage.set_member_role(principal_id, identity.tenant_id, body.role):
         raise HTTPException(404, "No such member in your centre.")
     return {"principal_id": principal_id, "role": body.role}
+
+
+# --- invites (manager → teachers/students) -------------------------------------
+
+
+@app.get("/invites")
+async def invites(identity: ManagerIdentity) -> list[dict]:
+    """The centre's open invites — who's been asked in and hasn't signed in yet."""
+    return await storage.list_invites(identity.tenant_id)
+
+
+@app.post("/invites")
+async def create_invite(body: InviteIn, identity: ManagerIdentity) -> dict:
+    """Invite someone into the centre by email. Redeemed automatically the first
+    time that email signs in (verified against the JWT's email claim), then the
+    membership is anchored to their account forever — email is bootstrap only.
+    """
+    email = body.email.strip().lower()
+    if "@" not in email or len(email) < 3:
+        raise HTTPException(400, "That doesn't look like an email address.")
+    if body.role not in ASSIGNABLE_ROLES:
+        raise HTTPException(400, f"Role must be one of {', '.join(ASSIGNABLE_ROLES)}.")
+    invite_id = await storage.create_invite(identity.tenant_id, email, body.role)
+    return {"invite_id": invite_id, "email": email, "role": body.role}
+
+
+@app.delete("/invites/{invite_id}")
+async def revoke_invite(invite_id: str, identity: ManagerIdentity) -> dict:
+    """Withdraw an open invite before it's redeemed."""
+    if not await storage.delete_invite(invite_id, identity.tenant_id):
+        raise HTTPException(404, "No such open invite at your centre.")
+    return {"revoked": True}
+
+
+# --- platform tier (the SaaS operator — MULTI-CENTRE doc §4) -------------------
+
+
+@app.get("/platform/tenants")
+async def platform_tenants(identity: PlatformAdminIdentity) -> list[dict]:
+    """Every centre with member/invite counts — the operator's overview."""
+    return await storage.list_tenants()
+
+
+@app.post("/platform/tenants")
+async def platform_create_tenant(body: CentreIn, identity: PlatformAdminIdentity) -> dict:
+    """Onboard a centre: the tenant AND its first owner in one call, so a
+    memberless tenant can never exist (phenau's documented footgun). The owner
+    arrives as an open invite redeemed on their first verified sign-in — never a
+    direct attach by display email, which a client-sent header could spoof.
+    """
+    name = body.name.strip()
+    owner_email = body.owner_email.strip().lower()
+    if not name:
+        raise HTTPException(400, "The centre needs a name.")
+    if "@" not in owner_email or len(owner_email) < 3:
+        raise HTTPException(400, "That doesn't look like an email address.")
+    tenant_id = await storage.create_tenant(name)
+    invite_id = await storage.create_invite(tenant_id, owner_email, "owner")
+    logger.info(
+        "Platform admin %s created centre %s (%s) with owner invite for %s",
+        identity.principal_id, tenant_id, name, owner_email,
+    )
+    return {
+        "tenant_id": tenant_id,
+        "name": name,
+        "owner_invite_id": invite_id,
+        "owner_email": owner_email,
+    }

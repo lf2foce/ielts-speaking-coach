@@ -1,6 +1,19 @@
 # Multi-centre & roles — the operating model for many English centres
 
-**Status: designed, not built.** This is the plan for turning the single-centre
+**Status: built (§6 steps 1–4), except personal tenants.** The ladder is
+consolidated (`app/services/roles.py` — the ONE source of truth; the DB CHECK is
+*generated from it* in `storage.init()`), tenant resolution runs off memberships
+with an `X-Tenant-Id` active-tenant header (fail-closed, web self-heals a stale
+choice), the platform tier exists (`PLATFORM_ADMIN_CLERK_IDS` allowlist by
+clerk_user_id + `POST /platform/tenants` creating centre + owner-invite in one
+call, `/platform` page on web), and invites live in `pending_invites` — redeemed
+at sign-in **only against the JWT's email claim** (a client header would be
+spoofable; see `.env.example` for the one Clerk toggle this needs). Centreless
+sign-ups still land in the default centre; personal tenants remain deferred to
+B2C. Guards: `require_min_role()` + a `/me` endpoint the UI gates from,
+independently of page data. Tests: `api/tests/test_authz.py`.
+
+This is the plan for turning the single-centre
 app into a SaaS that **onboards many English centres**, and the role model that
 should carry it. It builds on [`IDENTITY-AND-TENANCY.md`](./IDENTITY-AND-TENANCY.md)
 (the principal / tenant / membership foundation — built) and **revises its §6
@@ -165,14 +178,16 @@ needs, in order:
 
 ## 6. Order of work (when multi-centre starts)
 
-1. **Consolidate the ladder** — `ROLE_HIERARCHY` + `require_min_role()` replacing
+1. ✅ **Consolidate the ladder** — `ROLE_HIERARCHY` + `require_min_role()` replacing
    the scattered tuples; add the `memberships.role` CHECK. Pure refactor, no
    behaviour change; do it first so everything after builds on one authz spine.
-2. **Tenant resolution by membership** + active-tenant header/cookie.
-3. **Platform tier** — super-admin allowlist + centre provisioning (tenant +
-   first owner, one call).
-4. **Invites** (manager → teachers/students) and **personal tenants** for
-   centreless sign-ups, with email dedupe.
+2. ✅ **Tenant resolution by membership** + active-tenant header (`X-Tenant-Id`;
+   localStorage on web — the cookie mirror waits for an SSR/EventSource need).
+3. ✅ **Platform tier** — super-admin allowlist + centre provisioning (tenant +
+   first owner-invite, one call).
+4. ✅ **Invites** (manager → teachers/students; redeemed against the verified JWT
+   email only). ⬜ **Personal tenants** for centreless sign-ups — still deferred;
+   they land in the default centre.
 5. **Later, on their triggers:** `classes` data-scoping (first centre with real
    class lists); an `assistant` rung (first real need); per-resource grants /
    permissions table (only if two centres force divergent role meanings).

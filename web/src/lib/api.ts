@@ -19,8 +19,28 @@ export interface CriterionScore {
   cited_evidence: Evidence[];
 }
 
+/** One weakest-criterion entry. `advice_vi` (Vietnamese, the parent-facing
+ * report's primary language) exists on results scored after the bilingual
+ * feedback landed — readers fall back to the English `advice`. */
+export interface FeedbackPriority {
+  criterion: string;
+  band: number;
+  advice: string[];
+  advice_vi?: string[];
+}
+
+/** Per-part evidence stored with a scored placement — the report renders the
+ * transcript from it. Present on results fetched via GET (stored row); the
+ * immediate /score response carries it too. */
+export interface EvidencePart {
+  part_id: string;
+  prompt: string;
+  transcript: string;
+}
+
 export interface ScoreResult {
   session_id: string;
+  created_at?: string;
   held: boolean;
   hold_reasons: string[];
   pathways: Record<string, CriterionScore | number | string> & {
@@ -36,10 +56,13 @@ export interface ScoreResult {
   };
   feedback: {
     strongest: string;
-    priorities: { criterion: string; band: number; advice: string[] }[];
+    priorities: FeedbackPriority[];
   };
   rubric_version: string;
   grader_model: string;
+  evidence?: EvidencePart[];
+  /** Typed-in display details from the welcome form — never identity. */
+  candidate?: { full_name?: string; email?: string; program?: string; location?: string };
 }
 
 export interface PracticeReview {
@@ -193,6 +216,7 @@ export async function fetchPartAudio(
 
 export interface WritingResult {
   session_id: string;
+  created_at?: string;
   writing: {
     task_response: CriterionScore;
     coherence_cohesion: CriterionScore;
@@ -202,10 +226,13 @@ export interface WritingResult {
   };
   feedback: {
     strongest: string;
-    priorities: { criterion: string; band: number; advice: string[] }[];
+    priorities: FeedbackPriority[];
   };
   held: boolean;
   hold_reasons: string[];
+  rubric_version?: string;
+  grader_model?: string;
+  candidate?: { full_name?: string };
 }
 
 /** Grading transcribes nothing but still runs a grader over the essay — tens of
@@ -318,6 +345,112 @@ export async function setMemberRole(
     const body = await res.json().catch(() => null);
     throw new Error(body?.detail ?? `Couldn't change that role (${res.status})`);
   }
+}
+
+// --- identity: who am I, where am I acting -----------------------------------
+
+export interface Membership {
+  tenant_id: string;
+  role: MemberRole | null;
+  name: string | null;
+  kind: "centre" | "personal" | null;
+}
+
+export interface Me {
+  principal_id: string;
+  is_guest: boolean;
+  is_platform_admin: boolean;
+  tenant: Membership;
+  memberships: Membership[];
+}
+
+/** Thrown when the stored active tenant isn't one of the caller's centres any
+ * more (removed, or stale localStorage) — the switcher heals by clearing it. */
+export class NotAMemberError extends Error {}
+
+/** Who am I, my role at the active centre, and every centre I belong to.
+ * Fetched independently of page data, so a data error never hides a permission
+ * the user has. */
+export async function fetchMe(auth: AuthHeaders): Promise<Me> {
+  const res = await fetch(`${API_BASE}/me`, { headers: auth });
+  if (res.status === 403) throw new NotAMemberError("Not a member of that centre.");
+  if (!res.ok) throw new Error(`Couldn't load your account (${res.status})`);
+  return res.json();
+}
+
+// --- invites (manager → teachers/students) -----------------------------------
+
+export interface Invite {
+  invite_id: string;
+  email: string;
+  role: MemberRole;
+  created_at: string;
+}
+
+export async function fetchInvites(auth: AuthHeaders): Promise<Invite[]> {
+  const res = await fetch(`${API_BASE}/invites`, { headers: auth });
+  if (res.status === 403) throw new NotAManagerError("Manager access only.");
+  if (!res.ok) throw new Error(`Couldn't load invites (${res.status})`);
+  return res.json();
+}
+
+export async function createInvite(
+  email: string,
+  role: MemberRole,
+  auth: AuthHeaders
+): Promise<void> {
+  const res = await fetch(`${API_BASE}/invites`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...auth },
+    body: JSON.stringify({ email, role }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.detail ?? `Couldn't send that invite (${res.status})`);
+  }
+}
+
+export async function revokeInvite(inviteId: string, auth: AuthHeaders): Promise<void> {
+  const res = await fetch(`${API_BASE}/invites/${inviteId}`, {
+    method: "DELETE",
+    headers: auth,
+  });
+  if (!res.ok) throw new Error(`Couldn't revoke that invite (${res.status})`);
+}
+
+// --- platform tier (the SaaS operator) ---------------------------------------
+
+export interface Centre {
+  tenant_id: string;
+  kind: "centre" | "personal";
+  name: string;
+  created_at: string;
+  members: number;
+  open_invites: number;
+}
+
+export async function fetchCentres(auth: AuthHeaders): Promise<Centre[]> {
+  const res = await fetch(`${API_BASE}/platform/tenants`, { headers: auth });
+  if (res.status === 403) throw new NotAManagerError("Platform operator access only.");
+  if (!res.ok) throw new Error(`Couldn't load centres (${res.status})`);
+  return res.json();
+}
+
+export async function createCentre(
+  name: string,
+  ownerEmail: string,
+  auth: AuthHeaders
+): Promise<{ tenant_id: string; owner_email: string }> {
+  const res = await fetch(`${API_BASE}/platform/tenants`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...auth },
+    body: JSON.stringify({ name, owner_email: ownerEmail }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.detail ?? `Couldn't create that centre (${res.status})`);
+  }
+  return res.json();
 }
 
 /** Reviewing means transcribing the whole conversation, measuring it and

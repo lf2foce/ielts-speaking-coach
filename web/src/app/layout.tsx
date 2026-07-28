@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { ClerkProvider } from "@clerk/nextjs";
 import { ClaimOnLogin } from "@/components/auth/claim-on-login";
+import { TenantGuard } from "@/components/auth/tenant-guard";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -36,6 +37,7 @@ export default function RootLayout({
         <ClerkProvider>
           {children}
           <ClaimOnLogin />
+          <TenantGuard />
         </ClerkProvider>
       </body>
     </html>
