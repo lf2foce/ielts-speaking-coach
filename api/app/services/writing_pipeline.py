@@ -65,6 +65,35 @@ _ADVICE: dict[str, list[str]] = {
 }
 
 
+# Vietnamese versions of _ADVICE, entry for entry (spec §7: report is bilingual,
+# Vietnamese primary for parents; English criterion names kept).
+_ADVICE_VI: dict[str, list[str]] = {
+    "task_response": [
+        "Trả lời đủ mọi vế của đề, và nêu rõ quan điểm ở cả mở bài lẫn kết bài.",
+        "Phát triển mỗi ý chính bằng một lý do và một ví dụ cụ thể, thay vì liệt kê ý.",
+        "Bám sát câu hỏi — tránh trôi sang những ý liên quan nhưng lạc đề.",
+    ],
+    "coherence_cohesion": [
+        "Mỗi đoạn một ý trung tâm rõ ràng, mở đầu bằng câu chủ đề.",
+        "Dùng đa dạng từ nối (however, in contrast, as a result) thay vì lặp lại and / but / so.",
+        "Dùng phép quy chiếu (this, such, the former) để nối câu mà không lặp lại danh từ.",
+    ],
+    "lexical_resource": [
+        "Dùng từ vựng chính xác, đúng chủ đề thay vì từ chung chung.",
+        "Chú ý collocation và dạng từ (make a decision, economic growth).",
+        "Soát lại lỗi chính tả và lỗi biến đổi dạng từ.",
+    ],
+    "grammatical_range_accuracy": [
+        "Trộn cấu trúc phức (mệnh đề quan hệ, câu điều kiện) với câu đơn — "
+        "đừng chỉ viết câu đơn.",
+        "Kiểm tra hoà hợp chủ ngữ - động từ, mạo từ, và sự nhất quán của thì.",
+        "Chấm câu chính xác, nhất là dấu phẩy và ranh giới câu.",
+    ],
+}
+
+assert _ADVICE.keys() == _ADVICE_VI.keys(), "_ADVICE and _ADVICE_VI must cover the same criteria"
+
+
 def _criterion(result: WritingResult, key: str) -> CriterionScore:
     return getattr(result, key)
 
@@ -86,7 +115,12 @@ def _build_feedback(result: WritingResult) -> dict:
     weakest = sorted(bands.items(), key=lambda kv: kv[1])[:3]
     return {
         "priorities": [
-            {"criterion": _LABELS[key], "band": band, "advice": _ADVICE[key]}
+            {
+                "criterion": _LABELS[key],
+                "band": band,
+                "advice": _ADVICE[key],
+                "advice_vi": _ADVICE_VI[key],
+            }
             for key, band in weakest
         ],
         "strongest": _LABELS[max(bands, key=lambda k: bands[k])],

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { PrimaryButton } from "@/components/total/shell";
 import type { ScoreResult } from "@/lib/api";
 
@@ -107,11 +108,16 @@ export function ResultStep({
       </div>
 
       <p className="mt-3 text-xs leading-relaxed text-total-gray">
-        A full report goes to you and the center, and a teacher will suggest a class to visit.
         *Band is indicative — Academic team only.
       </p>
 
-      <div className="mt-auto pt-4">
+      <div className="mt-auto flex flex-col gap-2 pt-4">
+        <Link
+          href={`/report/${result.session_id}`}
+          className="rounded-xl border border-total-navy/20 px-4 py-3 text-center text-sm font-semibold text-total-navy transition hover:bg-total-navy/5"
+        >
+          Xem báo cáo đầy đủ · Full report →
+        </Link>
         <PrimaryButton onClick={onDone}>Done</PrimaryButton>
       </div>
     </div>

@@ -1,6 +1,7 @@
 "use client";
 
 import { PrimaryButton } from "@/components/total/shell";
+import { TranscriptView, type TranscriptQuote } from "@/components/report/transcript-view";
 import type { PracticeReview } from "@/lib/api";
 
 function Section({
@@ -127,6 +128,29 @@ export function PracticeReviewView({
             </li>
           ))}
         </ol>
+      </Section>
+
+      {/* The full transcript, with the coach's quoted spans and measured fillers
+          marked in place — "see exactly what you said". Collapsed by default so
+          the advice stays the page's headline. */}
+      <Section title="What you said" count={review.transcript ? 1 : 0}>
+        <details className="rounded-xl border border-total-navy/15 p-3">
+          <summary className="cursor-pointer text-xs font-semibold text-total-navy-dark">
+            Read the transcript
+          </summary>
+          <div className="mt-2">
+            <TranscriptView
+              text={review.transcript}
+              quotes={
+                [
+                  ...coaching.grammar.map((g) => ({ text: g.said, kind: "grammar" as const })),
+                  ...coaching.word_choice.map((w) => ({ text: w.said, kind: "word" as const })),
+                  ...coaching.pronunciation.map((p) => ({ text: p.word, kind: "pron" as const })),
+                ] satisfies TranscriptQuote[]
+              }
+            />
+          </div>
+        </details>
       </Section>
 
       <div className="mt-auto pt-5">

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { PrimaryButton } from "@/components/total/shell";
 import type { WritingResult } from "@/lib/api";
 
@@ -98,7 +99,13 @@ export function WritingResultView({
         guidance. A teacher confirms placement.
       </p>
 
-      <div className="mt-auto pt-4">
+      <div className="mt-auto flex flex-col gap-2 pt-4">
+        <Link
+          href={`/report/${result.session_id}`}
+          className="rounded-xl border border-total-navy/20 px-4 py-3 text-center text-sm font-semibold text-total-navy transition hover:bg-total-navy/5"
+        >
+          Xem báo cáo đầy đủ · Full report →
+        </Link>
         <PrimaryButton onClick={onDone}>Done</PrimaryButton>
       </div>
     </div>
