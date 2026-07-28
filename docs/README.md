@@ -10,7 +10,8 @@ the order they depend on each other.
 | 2 | [`STORAGE-MIGRATION.md`](./STORAGE-MIGRATION.md) | SQLite + local files → Neon + Vercel Blob. The durable foundation. | **built** |
 | 3 | [`IDENTITY-AND-TENANCY.md`](./IDENTITY-AND-TENANCY.md) | principal / tenant / membership. Accounts, roles, history — Phase 1 (all three views) is live; §10 records the deltas. | **built** |
 | 4 | [`DEPLOYMENT.md`](./DEPLOYMENT.md) | Where it runs: web on Vercel, API on FastAPI Cloud — two deploys, both live. PyAV instead of ffmpeg, no Docker. | **built** |
-| 5 | [`MULTI-CENTRE-AND-ROLES.md`](./MULTI-CENTRE-AND-ROLES.md) | The operating model for onboarding many centres: the three-axis role model (evidence from phenau_v3), the platform tier, and the order of work. | planned |
+| 5 | [`MULTI-CENTRE-AND-ROLES.md`](./MULTI-CENTRE-AND-ROLES.md) | The operating model for onboarding many centres: the three-axis role model (evidence from phenau_v3), the platform tier, and the order of work. | **built** (§6 1–4, minus personal tenants) |
+| 6 | [`DEMO-CENTRE.md`](./DEMO-CENTRE.md) | The seeded demo centre: the sales-demo runbook, what gets seeded, the safety fences, and the five-minute walkthrough. | **built** |
 
 (Numbered here rather than as filename prefixes, so the cross-links between docs
 don't break. This table is the canonical order.)
@@ -57,13 +58,16 @@ roles in-app), student (history + progress), the centre dashboard, and role
 checks on every endpoint. Also shipped along the way: the standalone **writing
 assessment** (upload an essay → IELTS Writing bands).
 
-### Phase 2.5 — multi-centre foundation (next; doc 5)
+### Phase 2.5 — multi-centre foundation ✅ done (doc 5; personal tenants deferred)
 
-What onboarding a second centre actually blocks on — not roles, tenant plumbing:
-tenant resolution by membership (today every caller lands in the hardcoded
-default tenant), the platform super-admin + centre provisioning, invites, and
-personal tenants for centreless sign-ups. Doc 5 has the design and the order of
-work, with the role model held deliberately flat.
+What onboarding a second centre actually blocked on — not roles, tenant
+plumbing. Now in: tenant resolution by membership with an `X-Tenant-Id` active
+tenant (fail-closed), the one role ladder (`roles.py`, DB CHECK generated from
+it), `/me`, the platform super-admin + centre provisioning (`/platform`), and
+invites redeemed against the JWT's verified email. Personal tenants for
+centreless sign-ups remain deferred — they still land in the default centre.
+Also in: the bilingual parent-facing report (`/report/[sessionId]`) and the
+seeded demo centre (doc 6).
 
 ### Phase 3 — B2C and iOS
 
